@@ -545,6 +545,15 @@ JS_EXTERN JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options);
 JS_EXTERN void JS_FreeRuntime(JSRuntime *rt);
 JS_EXTERN void *JS_GetRuntimeOpaque(JSRuntime *rt);
 JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
+/* Runtime-wide continuation data, initially JS_UNDEFINED. The getter returns
+   an owned reference. The setter borrows value, which must belong to rt.
+   Promise reactions capture data at registration; other jobs at enqueue time.
+   Job execution restores the caller's data, including on exceptions. Ordinary
+   synchronous calls do not restore it: embedders must save/set/restore explicitly.
+   Pass JS_UNDEFINED to clear the slot. Captured objects retain their identity. */
+JS_EXTERN JSValue JS_GetContinuationPreservedEmbedderData(JSRuntime *rt);
+JS_EXTERN void JS_SetContinuationPreservedEmbedderData(JSRuntime *rt,
+                                                       JSValueConst value);
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,
                                      JSRuntimeFinalizer *finalizer, void *arg);
 typedef void JS_MarkFunc(JSRuntime *rt, JSGCObjectHeader *gp);
