@@ -370,6 +370,7 @@ struct JSRuntime {
     uintptr_t stack_limit; /* lower stack limit */
 
     JSValue current_exception;
+    JSValue continuation_preserved_embedder_data;
     /* true if inside an out of memory error, to avoid recursing */
     bool in_out_of_memory;
     /* true if inside build_backtrace, to avoid recursing */
@@ -1074,6 +1075,7 @@ typedef struct JSJobEntry {
     struct list_head link;
     JSContext *ctx;
     JSJobFunc *job_func;
+    JSValue continuation_preserved_embedder_data;
     int argc;
     JSValue argv[];
 } JSJobEntry;
@@ -2343,6 +2345,8 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
 #endif
     init_list_head(&rt->job_list);
 
+    rt->continuation_preserved_embedder_data = JS_UNDEFINED;
+
     if (JS_InitAtoms(rt))
         goto fail;
 
@@ -2486,8 +2490,8 @@ void JS_SetSharedArrayBufferFunctions(JSRuntime *rt,
 }
 
 /* return 0 if OK, < 0 if exception */
-int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
-                  int argc, JSValueConst *argv)
+static int js_enqueue_job(JSContext *ctx, JSJobFunc *job_func,
+                          int argc, JSValueConst *argv, JSValueConst data)
 {
     JSRuntime *rt = ctx->rt;
     JSJobEntry *e;
@@ -2500,12 +2504,32 @@ int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
         return -1;
     e->ctx = ctx;
     e->job_func = job_func;
+    e->continuation_preserved_embedder_data = js_dup(data);
     e->argc = argc;
     for(i = 0; i < argc; i++) {
         e->argv[i] = js_dup(argv[i]);
     }
     list_add_tail(&e->link, &rt->job_list);
     return 0;
+}
+
+int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func,
+                  int argc, JSValueConst *argv)
+{
+    return js_enqueue_job(ctx, job_func, argc, argv,
+                          ctx->rt->continuation_preserved_embedder_data);
+}
+
+JSValue JS_GetContinuationPreservedEmbedderData(JSRuntime *rt)
+{
+    return js_dup(rt->continuation_preserved_embedder_data);
+}
+
+void JS_SetContinuationPreservedEmbedderData(JSRuntime *rt, JSValueConst value)
+{
+    JSValue old = rt->continuation_preserved_embedder_data;
+    rt->continuation_preserved_embedder_data = js_dup(value);
+    JS_FreeValueRT(rt, old);
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -2527,7 +2551,7 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
 {
     JSContext *ctx;
     JSJobEntry *e;
-    JSValue res;
+    JSValue res, saved_data, job_data;
     int i, ret;
 
     if (list_empty(&rt->job_list)) {
@@ -2539,7 +2563,14 @@ int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx)
     e = list_entry(rt->job_list.next, JSJobEntry, link);
     list_del(&e->link);
     ctx = e->ctx;
+    /* Move the queue's reference into the slot. The saved reference remains
+       a GC root even if this job replaces the slot or executes nested jobs. */
+    saved_data = rt->continuation_preserved_embedder_data;
+    rt->continuation_preserved_embedder_data = e->continuation_preserved_embedder_data;
     res = e->job_func(e->ctx, e->argc, vc(e->argv));
+    job_data = rt->continuation_preserved_embedder_data;
+    rt->continuation_preserved_embedder_data = saved_data;
+    JS_FreeValueRT(rt, job_data);
     for(i = 0; i < e->argc; i++)
         JS_FreeValue(ctx, e->argv[i]);
     if (JS_IsException(res))
@@ -2641,12 +2672,17 @@ void JS_FreeRuntime(JSRuntime *rt)
     struct list_head *el, *el1;
     bool leak = false;
     int i;
+    JSValue data;
 
     rt->in_free = true;
     JS_FreeValueRT(rt, rt->current_exception);
+    data = rt->continuation_preserved_embedder_data;
+    rt->continuation_preserved_embedder_data = JS_UNDEFINED;
+    JS_FreeValueRT(rt, data);
 
     list_for_each_safe(el, el1, &rt->job_list) {
         JSJobEntry *e = list_entry(el, JSJobEntry, link);
+        JS_FreeValueRT(rt, e->continuation_preserved_embedder_data);
         for(i = 0; i < e->argc; i++)
             JS_FreeValueRT(rt, e->argv[i]);
         js_free_rt(rt, e);
@@ -55512,6 +55548,7 @@ typedef struct JSPromiseReactionData {
     struct list_head link; /* not used in promise_reaction_job */
     JSValue resolving_funcs[2];
     JSValue handler;
+    JSValue continuation_preserved_embedder_data;
 } JSPromiseReactionData;
 
 JSPromiseStateEnum JS_PromiseState(JSContext *ctx, JSValueConst promise)
@@ -55579,6 +55616,7 @@ static void promise_reaction_data_free(JSRuntime *rt,
     JS_FreeValueRT(rt, rd->resolving_funcs[0]);
     JS_FreeValueRT(rt, rd->resolving_funcs[1]);
     JS_FreeValueRT(rt, rd->handler);
+    JS_FreeValueRT(rt, rd->continuation_preserved_embedder_data);
     js_free_rt(rt, rd);
 }
 
@@ -55682,7 +55720,8 @@ static void fulfill_or_reject_promise(JSContext *ctx, JSValueConst promise,
         args[2] = rd->handler;
         args[3] = js_bool(is_reject);
         args[4] = value;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args,
+                       rd->continuation_preserved_embedder_data);
         list_del(&rd->link);
         promise_reaction_data_free(ctx->rt, rd);
     }
@@ -55891,6 +55930,7 @@ static void js_promise_mark(JSRuntime *rt, JSValueConst val,
             JS_MarkValue(rt, rd->resolving_funcs[0], mark_func);
             JS_MarkValue(rt, rd->resolving_funcs[1], mark_func);
             JS_MarkValue(rt, rd->handler, mark_func);
+            JS_MarkValue(rt, rd->continuation_preserved_embedder_data, mark_func);
         }
     }
     JS_MarkValue(rt, s->promise_result, mark_func);
@@ -56488,6 +56528,8 @@ static __exception int perform_promise_then(JSContext *ctx,
         if (!JS_IsFunction(ctx, handler))
             handler = JS_UNDEFINED;
         rd->handler = js_dup(handler);
+        rd->continuation_preserved_embedder_data =
+            js_dup(ctx->rt->continuation_preserved_embedder_data);
         rd_array[i] = rd;
     }
 
@@ -56504,7 +56546,8 @@ static __exception int perform_promise_then(JSContext *ctx,
         args[2] = rd->handler;
         args[3] = js_bool(i);
         args[4] = s->promise_result;
-        JS_EnqueueJob(ctx, promise_reaction_job, 5, args);
+        js_enqueue_job(ctx, promise_reaction_job, 5, args,
+                       rd->continuation_preserved_embedder_data);
         for(i = 0; i < 2; i++)
             promise_reaction_data_free(ctx->rt, rd_array[i]);
     }
