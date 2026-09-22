@@ -57475,6 +57475,8 @@ static JSValueConst js_async_backtrace_step(JSContext *ctx, DynBuf *dbuf,
             if (!sf)
                 return JS_UNDEFINED;
             backtrace_add_frame(ctx, dbuf, csd, pi, has_prepare, sf, true);
+            if (JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode->backtrace_barrier)
+                return JS_UNDEFINED;
             return js_coro_result_promise(&s->header);
         }
     case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
@@ -57504,6 +57506,8 @@ static JSValueConst js_async_backtrace_step(JSContext *ctx, DynBuf *dbuf,
             if (!sf)
                 return JS_UNDEFINED;
             backtrace_add_frame(ctx, dbuf, csd, pi, has_prepare, sf, true);
+            if (JS_VALUE_GET_OBJ(sf->cur_func)->u.func.function_bytecode->backtrace_barrier)
+                return JS_UNDEFINED;
             return js_coro_result_promise(&p->header);
         }
         if (cd->func == js_promise_all_resolve_element) {
@@ -57537,6 +57541,7 @@ static void build_async_backtrace(JSContext *ctx, DynBuf *dbuf,
        frame; a promise graph built with then() can contain a cycle */
     for (hops = 0; hops < 64 && *pi < stack_trace_limit; hops++) {
         JSPromiseData *s;
+        JSPromiseReactionData *rd, *reject_rd;
         struct list_head *reactions;
 
         s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
@@ -57549,10 +57554,23 @@ static void build_async_backtrace(JSContext *ctx, DynBuf *dbuf,
         if (s->promise_state != JS_PROMISE_PENDING ||
             list_empty(reactions) || reactions->next != reactions->prev)
             break;
+        rd = list_entry(reactions->next, JSPromiseReactionData, link);
+        /* Promise.any() puts its indexed element handler on the rejection
+           branch; its fulfillment handler only resolves the result promise.
+           Reaction pairs are registered together by perform_promise_then(). */
+        reject_rd = list_entry(s->promise_reactions[1].next,
+                               JSPromiseReactionData, link);
+        if (JS_IsObject(reject_rd->handler)) {
+            JSObject *p = JS_VALUE_GET_OBJ(reject_rd->handler);
+            if (p->class_id == JS_CLASS_C_FUNCTION_DATA) {
+                JSCFunctionDataRecord *cd = p->u.c_function_data_record;
+                if (cd && cd->func == js_promise_all_resolve_element &&
+                    (cd->magic & 3) == PROMISE_MAGIC_any)
+                    rd = reject_rd;
+            }
+        }
         promise = js_async_backtrace_step(ctx, dbuf, csd, pi, has_prepare,
-                                          list_entry(reactions->next,
-                                                     JSPromiseReactionData,
-                                                     link));
+                                          rd);
     }
 }
 
