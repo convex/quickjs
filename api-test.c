@@ -237,6 +237,51 @@ static void async_call(void)
     JS_FreeRuntime(rt);
 }
 
+/* JS_SetAsyncStackTraces() turns off the async frames that are recovered from
+   the promise graph; the ordinary frames are unaffected. */
+static char *async_stack_trace(bool enable)
+{
+    static const char code[] =
+"globalThis.result = ''; \
+ async function boom() { await 0; throw new Error('boom'); } \
+ async function outer() { await boom(); } \
+ outer().catch(e => { globalThis.result = e.stack; });";
+
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JS_SetAsyncStackTraces(rt, enable);
+    JSValue ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    while (JS_IsJobPending(rt))
+        assert(JS_ExecutePendingJob(rt, &ctx) >= 0);
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue result = JS_GetPropertyStr(ctx, global, "result");
+    const char *str = JS_ToCString(ctx, result);
+    char *stack = strdup(str);
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, global);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return stack;
+}
+
+static void async_stack_traces(void)
+{
+    char *stack;
+
+    stack = async_stack_trace(/*enable*/true);
+    assert(strstr(stack, "at boom"));
+    assert(strstr(stack, "at async outer"));
+    free(stack);
+
+    stack = async_stack_trace(/*enable*/false);
+    assert(strstr(stack, "at boom"));
+    assert(!strstr(stack, "async"));
+    free(stack);
+}
+
 static void std_eval_interrupt_handler(void)
 {
     static const char code[] =
@@ -2437,5 +2482,6 @@ int main(void)
     new_typed_array();
     std_eval_interrupt_handler();
     private_symbols();
+    async_stack_traces();
     return 0;
 }
