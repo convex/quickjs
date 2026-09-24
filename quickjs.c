@@ -17601,22 +17601,26 @@ static __exception int js_op_using_check(JSContext *ctx, JSValueConst val,
     return 0;
 }
 
-static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp)
+static __exception int js_iterator_get_value_done(JSContext *ctx, JSValue *sp,
+                                                   int catch_offset)
 {
-    JSValue obj, value;
+    JSValue obj, value, done_val;
     int done;
     obj = sp[-1];
     if (!JS_IsObject(obj)) {
         JS_ThrowTypeError(ctx, "iterator must return an object");
         return -1;
     }
-    value = JS_IteratorGetCompleteValue(ctx, obj, &done);
+    done_val = JS_GetProperty(ctx, obj, JS_ATOM_done);
+    if (JS_IsException(done_val))
+        return -1;
+    done = JS_ToBoolFree(ctx, done_val);
+    value = done ? JS_UNDEFINED : JS_GetProperty(ctx, obj, JS_ATOM_value);
     if (JS_IsException(value))
         return -1;
     JS_FreeValue(ctx, obj);
-    /* put again the catch offset so that exceptions close the
-       iterator */
-    sp[-2] = JS_NewCatchOffset(ctx, 0);
+    /* Only errors in the binding or body close the iterator. */
+    sp[-2] = JS_NewCatchOffset(ctx, catch_offset);
     sp[-1] = value;
     sp[0] = js_bool(done);
     if (done) {
@@ -19708,8 +19712,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             BREAK;
         CASE(OP_iterator_get_value_done):
             sf->cur_pc = pc;
-            if (js_iterator_get_value_done(ctx, sp))
+            if (js_iterator_get_value_done(ctx, sp,
+                                           pc + get_u32(pc) - b->byte_code_buf))
                 goto exception;
+            pc += 4;
             sp += 1;
             BREAK;
         CASE(OP_check_object):
@@ -28982,25 +28988,10 @@ static void pop_break_entry(JSFunctionDef *fd)
     fd->top_break = be->prev;
 }
 
-static void emit_iterator_close(JSParseState *s, bool is_async,
-                                bool preserve_completion)
+/* Consume the async iterator on top of the stack. */
+static void emit_async_iterator_close(JSParseState *s)
 {
     int label_no_return, label_done;
-
-    if (!is_async) {
-        emit_op(s, OP_iterator_close);
-        return;
-    }
-
-    if (preserve_completion) {
-        /* iter_obj next completion -> completion iter_obj */
-        emit_op(s, OP_nip);
-        emit_op(s, OP_swap);
-    } else {
-        /* iter_obj next catch_offset -> iter_obj */
-        emit_op(s, OP_drop);
-        emit_op(s, OP_drop);
-    }
     emit_op(s, OP_dup);
     emit_op(s, OP_is_undefined);
     label_done = emit_goto(s, OP_if_true, -1);
@@ -29019,6 +29010,26 @@ static void emit_iterator_close(JSParseState *s, bool is_async,
     emit_op(s, OP_drop);
     emit_label(s, label_done);
     emit_op(s, OP_drop);
+}
+
+static void emit_iterator_close(JSParseState *s, bool is_async,
+                                bool preserve_completion)
+{
+    if (!is_async) {
+        emit_op(s, OP_iterator_close);
+        return;
+    }
+
+    if (preserve_completion) {
+        /* iter_obj next completion -> completion iter_obj */
+        emit_op(s, OP_nip);
+        emit_op(s, OP_swap);
+    } else {
+        /* iter_obj next catch_offset -> iter_obj */
+        emit_op(s, OP_drop);
+        emit_op(s, OP_drop);
+    }
+    emit_async_iterator_close(s);
 }
 
 static __exception int emit_break(JSParseState *s, JSAtom name, int is_cont)
@@ -29466,6 +29477,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     bool has_initializer, is_for_of, has_destructuring;
     int tok, tok1, opcode, scope, block_scope_level;
     int label_next, label_expr, label_cont, label_body, label_break;
+    int label_catch = -1, label_end = -1;
     int pos_next, pos_expr;
     BlockEnv break_entry;
 
@@ -29488,6 +29500,16 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     push_break_entry(s->cur_func, &break_entry,
                      label_name, label_break, label_cont, 1);
     break_entry.scope_level = block_scope_level;
+    if (is_async) {
+        /* The binding is compiled before the iterable expression, but runs
+           after the iterator has been created. A yield in its initializer
+           can therefore return from the generator and must close it. */
+        break_entry.has_iterator = true;
+        break_entry.is_async_iterator = true;
+        break_entry.drop_count += 2;
+        label_catch = new_label(s);
+        label_end = new_label(s);
+    }
 
     label_expr = emit_goto(s, OP_goto, -1);
 
@@ -29647,6 +29669,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
     }
     if (next_token(s))
         return -1;
+    if (is_async)
+        break_entry.has_iterator = false;
     if (is_for_of) {
         if (js_parse_assign_expr(s))
             return -1;
@@ -29663,7 +29687,8 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
            not-yet-created iterator */
         break_entry.has_iterator = true;
         break_entry.is_async_iterator = is_async;
-        break_entry.drop_count += 2;
+        if (!is_async)
+            break_entry.drop_count += 2;
         if (is_async)
             emit_op(s, OP_for_await_of_start);
         else
@@ -29751,7 +29776,7 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
             /* get the result of the promise */
             emit_op(s, OP_await);
             /* unwrap the value and done values */
-            emit_op(s, OP_iterator_get_value_done);
+            emit_goto(s, OP_iterator_get_value_done, label_catch);
         } else {
             emit_op(s, OP_for_of_next);
             emit_u8(s, 0);
@@ -29771,6 +29796,25 @@ static __exception int js_parse_for_in_of(JSParseState *s, int label_name,
         emit_iterator_close(s, is_async, false);
     } else {
         emit_op(s, OP_drop);
+    }
+    if (is_async) {
+        int label_close_error = new_label(s);
+        emit_goto(s, OP_goto, label_end);
+        emit_label(s, label_catch);
+        /* The VM replaces the catch offset with the original exception. */
+        emit_op(s, OP_nip);
+        emit_op(s, OP_swap);
+        /* A throw in the loop body takes precedence over an error from
+           return(), but return() must still be awaited. */
+        emit_goto(s, OP_catch, label_close_error);
+        emit_op(s, OP_swap);
+        emit_async_iterator_close(s);
+        emit_op(s, OP_drop);
+        emit_op(s, OP_throw);
+        emit_label(s, label_close_error);
+        emit_op(s, OP_drop);
+        emit_op(s, OP_throw);
+        emit_label(s, label_end);
     }
     pop_break_entry(s->cur_func);
     pop_scope(s);
@@ -36025,6 +36069,7 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         case OP_if_false:
         case OP_if_true:
         case OP_catch:
+        case OP_iterator_get_value_done:
             s->jump_size++;
             goto no_change;
 
@@ -36543,6 +36588,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
             goto has_label;
 
         case OP_catch:
+        case OP_iterator_get_value_done:
             label = get_u32(bc_buf + pos + 1);
             goto has_label;
 
@@ -37437,6 +37483,12 @@ static __exception int compute_stack_size(JSContext *ctx,
             if (ss_check(ctx, s, pos + 1 + diff, op, stack_len, catch_pos))
                 goto fail;
             catch_pos = pos;
+            break;
+        case OP_iterator_get_value_done:
+            diff = get_u32(bc_buf + pos + 1);
+            if (ss_check(ctx, s, pos + 1 + diff, op, stack_len - 2,
+                         catch_pos >= 0 ? s->catch_pos_tab[catch_pos] : -1))
+                goto fail;
             break;
         case OP_for_of_start:
         case OP_for_await_of_start:
@@ -39097,7 +39149,7 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 30
+#define BC_VERSION 31
 
 typedef struct BCWriterState {
     JSContext *ctx;
