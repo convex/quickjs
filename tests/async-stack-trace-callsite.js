@@ -48,3 +48,23 @@ assert(typeof frames[2].getFunction(), "function");
 // the module's top-level await
 assert(frames[3].isAsync());
 assert(frames[3].getLineNumber(), 15);
+
+// Promise.any() keeps the element index on its rejection handler.
+Error.prepareStackTrace = (_, f) => f;
+async function anyOuter() { await Promise.any([Promise.reject(0), boom()]); }
+let anyError;
+try {
+    await anyOuter();
+} catch (e) {
+    anyError = e;
+}
+Error.prepareStackTrace = undefined;
+assert(anyError instanceof AggregateError);
+const anyFrames = anyError.errors[1].stack;
+assert(anyFrames[1].getFunctionName(), "Promise.any");
+assert(anyFrames[1].isAsync());
+assert(!anyFrames[1].isPromiseAll());
+assert(anyFrames[1].getPromiseIndex(), 1);
+assert(anyFrames[1].getFileName(), null);
+assert(anyFrames[1].getLineNumber(), null);
+assert(anyFrames[2].getFunctionName(), "anyOuter");
