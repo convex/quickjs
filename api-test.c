@@ -1582,7 +1582,7 @@ static void bulk_free_macros(void) {
     JSValue val0 = JS_NewObject(ctx);
     JSValue val1 = JS_NewArray(ctx);
     JSValue val2 = JS_NewDate(ctx, 0.0);
-    
+
     JSMemoryUsage mem_usage;
     JS_ComputeMemoryUsage(rt, &mem_usage);
     int obj_count = mem_usage.obj_count;
@@ -2836,8 +2836,209 @@ static void regexp_class_strings_bytecode(void)
     }
 }
 
+static JSValue cped_get(JSContext *ctx, JSValueConst this_val,
+                        int argc, JSValueConst *argv)
+{
+    return JS_GetContinuationPreservedEmbedderData(JS_GetRuntime(ctx));
+}
+
+static JSValue cped_set(JSContext *ctx, JSValueConst this_val,
+                        int argc, JSValueConst *argv)
+{
+    JS_SetContinuationPreservedEmbedderData(JS_GetRuntime(ctx), argv[0]);
+    return JS_UNDEFINED;
+}
+
+static void cped_eval(JSContext *ctx, const char *code)
+{
+    JSValue result = eval(ctx, code);
+    if (JS_IsException(result)) {
+        js_std_dump_error(ctx);
+        abort();
+    }
+    JS_FreeValue(ctx, result);
+}
+
+static void cped_check(JSRuntime *rt, int expected)
+{
+    JSValue value = JS_GetContinuationPreservedEmbedderData(rt);
+    assert(JS_VALUE_GET_TAG(value) == JS_TAG_INT);
+    assert(JS_VALUE_GET_INT(value) == expected);
+    JS_FreeValueRT(rt, value);
+}
+
+static JSValue cped_job(JSContext *ctx, int argc, JSValueConst *argv)
+{
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSContext *job_ctx;
+    int mode = JS_VALUE_GET_INT(argv[0]);
+    cped_check(rt, mode);
+    JS_SetContinuationPreservedEmbedderData(rt, JS_NewInt32(ctx, 99));
+    JS_RunGC(rt);
+    if (mode == 1) {
+        assert(JS_ExecutePendingJob(rt, &job_ctx) == -1);
+        assert(job_ctx == ctx);
+        JS_FreeValue(ctx, JS_GetException(ctx));
+        cped_check(rt, 99);
+    } else if (mode == 2) {
+        return JS_ThrowTypeError(ctx, "job failure");
+    }
+    return JS_UNDEFINED;
+}
+
+static int cped_finalized;
+static bool cped_check_teardown_slot;
+
+static void cped_finalizer(JSRuntime *rt, JSValueConst value)
+{
+    if (cped_check_teardown_slot) {
+        JSValue data = JS_GetContinuationPreservedEmbedderData(rt);
+        assert(JS_IsUndefined(data));
+        JS_FreeValueRT(rt, data);
+    }
+    cped_finalized++;
+}
+
+static void continuation_preserved_embedder_data(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt), *other = JS_NewContext(rt), *job_ctx;
+    JSRuntime *separate = new_runtime();
+    JSValue value, global;
+    JSClassID class_id = 0;
+    JSClassDef class_def = { "ContinuationData", .finalizer = cped_finalizer };
+    int ret;
+
+    value = JS_GetContinuationPreservedEmbedderData(rt);
+    assert(JS_IsUndefined(value));
+    JS_FreeValueRT(rt, value);
+    JS_SetContinuationPreservedEmbedderData(rt, JS_NewInt32(ctx, 7));
+    cped_check(JS_GetRuntime(other), 7);
+    value = JS_GetContinuationPreservedEmbedderData(separate);
+    assert(JS_IsUndefined(value));
+    JS_FreeValueRT(separate, value);
+    JS_FreeRuntime(separate);
+    JS_FreeContext(other);
+
+    global = JS_GetGlobalObject(ctx);
+    JS_SetPropertyStr(ctx, global, "getData", JS_NewCFunction(ctx, cped_get, "getData", 0));
+    JS_SetPropertyStr(ctx, global, "setData", JS_NewCFunction(ctx, cped_set, "setData", 1));
+    JS_FreeValue(ctx, global);
+    cped_eval(ctx,
+        "var failures = [], count = 0;"
+        "function check(want) { count++; if (getData() !== want) failures.push([want, getData()]); }"
+        "var resolve, reject;"
+        "var p = new Promise(r => resolve = r);"
+        "var q = new Promise((r,j) => reject = j);"
+        "setData(1); p.then(() => check(1)); q.catch(() => check(1));"
+        "setData(2); p.then(() => check(2));"
+        "Promise.resolve().then(() => { check(2); setData(22); queueMicrotask(() => check(22)); });"
+        "Promise.reject(0).catch(() => check(2));"
+        "p.finally(() => check(2)).then(() => check(2));"
+        "p.then().then(() => check(2));"
+        "q.then().catch(() => check(2));"
+        "(async () => { await p; check(2); await 0; check(2); try { await q; } catch { check(2); } })();"
+        "(async () => { var g = (async function* () { await p; check(2); yield 1; await 0; check(2); })();"
+        " await g.next(); check(2); await g.next(); check(2); })();"
+        "Promise.resolve({then(r) { check(2); r(); }}).then(() => check(2));"
+        "queueMicrotask(() => check(2));"
+        "setData(3); resolve(); reject(0);"
+        "p.then(() => check(3)); q.catch(() => check(3));"
+        "setData(undefined); queueMicrotask(() => check(undefined));"
+        "setData(7);");
+    while ((ret = JS_ExecutePendingJob(rt, &job_ctx)) != 0) {
+        assert(ret == 1);
+        cped_check(rt, 7);
+        JS_RunGC(rt);
+    }
+    cped_eval(ctx, "if (failures.length || count !== 23) throw Error(JSON.stringify({failures,count}));");
+
+    for (int i = 1; i <= 2; i++) {
+        JSValueConst arg = JS_NewInt32(ctx, i);
+        JS_SetContinuationPreservedEmbedderData(rt, arg);
+        assert(JS_EnqueueJob(ctx, cped_job, 1, &arg) == 0);
+    }
+    JS_SetContinuationPreservedEmbedderData(rt, JS_NewInt32(ctx, 7));
+    assert(JS_ExecutePendingJob(rt, &job_ctx) == 1);
+    cped_check(rt, 7);
+    assert(JS_ExecutePendingJob(rt, &job_ctx) == 0);
+    cped_check(rt, 7);
+
+    JS_NewClassID(rt, &class_id);
+    assert(JS_NewClass(rt, class_id, &class_def) == 0);
+    value = JS_NewObjectClass(ctx, class_id);
+    JS_SetContinuationPreservedEmbedderData(rt, value);
+    JS_SetContinuationPreservedEmbedderData(rt, value);
+    /* Exceed the small-block arena so the memory limit forces allocation failure. */
+    {
+        JSValueConst args[128];
+        for (int i = 0; i < (int)countof(args); i++)
+            args[i] = JS_UNDEFINED;
+        JS_SetMemoryLimit(rt, 1);
+        assert(JS_EnqueueJob(ctx, cped_job, countof(args), args) == -1);
+        JS_SetMemoryLimit(rt, 0);
+    }
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    JS_FreeValue(ctx, value);
+    JS_RunGC(rt);
+    assert(cped_finalized == 0);
+    value = JS_GetContinuationPreservedEmbedderData(rt);
+    JS_SetContinuationPreservedEmbedderData(rt, JS_UNDEFINED);
+    JS_RunGC(rt);
+    assert(cped_finalized == 0); /* getter owns a reference */
+    JS_FreeValue(ctx, value);
+    assert(cped_finalized == 1);
+
+    /* An otherwise unreachable cycle through a pending reaction is collectible. */
+    value = JS_NewObjectClass(ctx, class_id);
+    JS_SetContinuationPreservedEmbedderData(rt, value);
+    cped_eval(ctx, "getData().promise = new Promise(() => {}); getData().promise.then(() => {});");
+    JS_FreeValue(ctx, value);
+    JS_SetContinuationPreservedEmbedderData(rt, JS_UNDEFINED);
+    JS_RunGC(rt);
+    assert(cped_finalized == 2);
+
+    /* Pending reactions alone keep the data alive until their job runs. */
+    value = JS_NewObjectClass(ctx, class_id);
+    JS_SetPropertyStr(ctx, value, "marker", JS_NewInt32(ctx, 42));
+    JS_SetContinuationPreservedEmbedderData(rt, value);
+    JS_FreeValue(ctx, value);
+    cped_eval(ctx,
+        "var release, observed;"
+        "new Promise(r => release = r).then(() => { observed = getData().marker; });");
+    JS_SetContinuationPreservedEmbedderData(rt, JS_UNDEFINED);
+    JS_RunGC(rt);
+    assert(cped_finalized == 2);
+    cped_eval(ctx, "release(); release = undefined;");
+    JS_RunGC(rt);
+    assert(cped_finalized == 2);
+    assert(JS_ExecutePendingJob(rt, &job_ctx) == 1);
+    cped_eval(ctx, "if (observed !== 42) throw Error('lost continuation data');");
+    JS_RunGC(rt);
+    assert(cped_finalized == 3);
+
+    /* A queued job keeps its data alive and releases it without execution. */
+    value = JS_NewObjectClass(ctx, class_id);
+    JS_SetContinuationPreservedEmbedderData(rt, value);
+    JS_FreeValue(ctx, value);
+    cped_eval(ctx, "queueMicrotask(() => {});");
+    JS_SetContinuationPreservedEmbedderData(rt, JS_UNDEFINED);
+    JS_RunGC(rt);
+    assert(cped_finalized == 3);
+    /* Runtime teardown also releases a nonempty current slot. */
+    value = JS_NewObjectClass(ctx, class_id);
+    JS_SetContinuationPreservedEmbedderData(rt, value);
+    JS_FreeValue(ctx, value);
+    JS_FreeContext(ctx);
+    cped_check_teardown_slot = true;
+    JS_FreeRuntime(rt);
+    cped_check_teardown_slot = false;
+    assert(cped_finalized == 5);
+}
+
 int main(void)
 {
+    continuation_preserved_embedder_data();
     cfunctions();
     sync_call();
     async_call();
