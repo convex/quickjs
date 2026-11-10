@@ -554,6 +554,13 @@ JS_EXTERN void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque);
 JS_EXTERN JSValue JS_GetContinuationPreservedEmbedderData(JSRuntime *rt);
 JS_EXTERN void JS_SetContinuationPreservedEmbedderData(JSRuntime *rt,
                                                        JSValueConst value);
+/* Enable (the default) or disable async stack traces: when an error is created
+   while the bottom-most frame belongs to an async function or async generator,
+   the stack trace is extended with the async call chain reconstructed from the
+   promise graph. Those frames are prefixed with "async " in Error.prototype.stack
+   and report CallSite.prototype.isAsync() === true. They share the
+   Error.stackTraceLimit budget with ordinary frames. */
+JS_EXTERN void JS_SetAsyncStackTraces(JSRuntime *rt, bool enable);
 JS_EXTERN int JS_AddRuntimeFinalizer(JSRuntime *rt,
                                      JSRuntimeFinalizer *finalizer, void *arg);
 typedef void JS_MarkFunc(JSRuntime *rt, JSGCObjectHeader *gp);
