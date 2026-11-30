@@ -927,6 +927,13 @@ function test_regexp()
     eval("/[\\-]/");
     eval("/[\\-]/u");
 
+    /* class set syntax characters are only reserved inside a class */
+    assert(/a-b/v.test("a-b"), true);
+    assert(new RegExp("a/b", "v").test("a/b"), true);
+    assert(/==/v.test("=="), true);
+    assert(/a!!/v.test("a!!"), true);
+    assert(/[a-b]&&/v.test("b&&"), true);
+
     /* test zero length matches */
     a = /()*?a/.exec(",");
     assert(a, null);
