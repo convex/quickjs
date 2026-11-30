@@ -70,7 +70,6 @@ typedef enum {
 
 #define CAPTURE_COUNT_MAX 255
 #define REGISTER_COUNT_MAX 255
-#define GROUP_NAME_SCOPE_MAX 255
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
 #define INTERRUPT_COUNTER_INIT 10000
@@ -80,6 +79,16 @@ typedef enum {
 #define CP_PS   0x2029
 
 #define TMP_BUF_SIZE 128
+
+/* A disjunction whose alternatives are still being parsed. Alternatives are
+   numbered in source order across the whole pattern, so the alternatives of
+   this disjunction parsed so far are first_alt..cur_alt, interleaved with
+   those of its nested disjunctions. */
+typedef struct REDisjunction {
+    struct REDisjunction *parent;
+    int first_alt;
+    int cur_alt;
+} REDisjunction;
 
 typedef struct {
     DynBuf byte_code;
@@ -92,12 +101,16 @@ typedef struct {
     bool ignore_case;
     bool multi_line;
     bool dotall;
-    uint8_t group_name_scope;
     int capture_count;
     int total_capture_count; /* -1 = not computed yet */
     int has_named_captures; /* -1 = don't know, 0 = no, 1 = yes */
     void *opaque;
     DynBuf group_names;
+    REDisjunction *disjunction; /* innermost open disjunction */
+    int alt_count; /* alternatives started so far */
+    /* for each capture, the most recently started alternative when the
+       capture was parsed */
+    int capture_alt[CAPTURE_COUNT_MAX];
     union {
         char error_msg[TMP_BUF_SIZE];
         char tmp_buf[TMP_BUF_SIZE];
@@ -1826,25 +1839,41 @@ static int find_group_name(REParseState *s, const char *name, bool emit_group_in
     return n;
 }
 
-static bool is_duplicate_group_name(REParseState *s, const char *name, int scope)
+/* Whether an open disjunction started a new alternative after a capture
+   parsed while 'alt' was the latest alternative, i.e. whether the capture and
+   the parse position lie in different alternatives of that disjunction. */
+static bool is_in_other_alternative(REParseState *s, int alt)
+{
+    REDisjunction *d;
+
+    for (d = s->disjunction; d; d = d->parent) {
+        if (d->first_alt <= alt && alt < d->cur_alt)
+            return true;
+    }
+    return false;
+}
+
+/* Two captures may share a name only if no match can include both, i.e. if
+   they lie in different alternatives of a common disjunction (ES2025). */
+static bool is_duplicate_group_name(REParseState *s, const char *name)
 {
     const char *p, *buf_end;
     size_t len, name_len;
-    int scope1;
-    
+    int capture_index;
+
     p = (char *)s->group_names.buf;
     if (!p)
-        return 0;
+        return false;
     buf_end = (char *)s->group_names.buf + s->group_names.size;
     name_len = strlen(name);
+    capture_index = 1;
     while (p < buf_end) {
         len = strlen(p);
-        if (len == name_len && memcmp(name, p, name_len) == 0) {
-            scope1 = (uint8_t)p[len + 1];
-            if (scope == scope1)
-                return true;
-        }
+        if (len == name_len && memcmp(name, p, name_len) == 0 &&
+            !is_in_other_alternative(s, s->capture_alt[capture_index]))
+            return true;
         p += len + LRE_GROUP_NAME_TRAILER_LEN;
+        capture_index++;
     }
     return false;
 }
@@ -2034,16 +2063,13 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
                                         &p)) {
                     return re_parse_error(s, "invalid group name");
                 }
-                /* poor's man method to test duplicate group
-                   names. */
-                /* XXX: this method does not catch all the errors*/
-                if (is_duplicate_group_name(s, s->u.tmp_buf, s->group_name_scope)) {
+                if (is_duplicate_group_name(s, s->u.tmp_buf)) {
                     return re_parse_error(s, "duplicate group name");
                 }
                 /* group name with a trailing zero */
                 dbuf_put(&s->group_names, (uint8_t *)s->u.tmp_buf,
                          strlen(s->u.tmp_buf) + 1);
-                dbuf_putc(&s->group_names, s->group_name_scope);
+                dbuf_putc(&s->group_names, 0);
                 s->has_named_captures = 1;
                 goto parse_capture;
             } else {
@@ -2061,6 +2087,7 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
             last_atom_start = s->byte_code.size;
             last_capture_count = s->capture_count;
             capture_index = s->capture_count++;
+            s->capture_alt[capture_index] = s->alt_count - 1;
             re_emit_op_u8(s, REOP_save_start + is_backward_dir,
                           capture_index);
 
@@ -2452,12 +2479,10 @@ static int re_parse_alternative(REParseState *s, bool is_backward_dir)
     return 0;
 }
 
-static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
+static int re_parse_alternatives(REParseState *s, REDisjunction *d,
+                                 bool is_backward_dir)
 {
     int start, len, pos;
-
-    if (lre_check_stack_overflow(s->opaque, 0))
-        return re_parse_error(s, "stack overflow");
 
     start = s->byte_code.size;
     if (re_parse_alternative(s, is_backward_dir))
@@ -2476,10 +2501,7 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
 
         pos = re_emit_op_u32(s, REOP_goto, 0);
 
-        if (re_has_named_captures(s) && s->group_name_scope == GROUP_NAME_SCOPE_MAX)
-            return re_parse_error(s, "too many named groups");
-
-        s->group_name_scope++;
+        d->cur_alt = s->alt_count++;
 
         if (re_parse_alternative(s, is_backward_dir))
             return -1;
@@ -2492,6 +2514,22 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
         put_u32(s->byte_code.buf + pos, len);
     }
     return 0;
+}
+
+static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
+{
+    REDisjunction d;
+    int ret;
+
+    if (lre_check_stack_overflow(s->opaque, 0))
+        return re_parse_error(s, "stack overflow");
+
+    d.parent = s->disjunction;
+    d.first_alt = d.cur_alt = s->alt_count++;
+    s->disjunction = &d;
+    ret = re_parse_alternatives(s, &d, is_backward_dir);
+    s->disjunction = d.parent;
+    return ret;
 }
 
 /* Allocate the registers as a stack. The control flow is recursive so
