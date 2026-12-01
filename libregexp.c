@@ -80,14 +80,13 @@ typedef enum {
 
 #define TMP_BUF_SIZE 128
 
-/* A disjunction whose alternatives are still being parsed. Alternatives are
-   numbered in source order across the whole pattern, so the alternatives of
-   this disjunction parsed so far are first_alt..cur_alt, interleaved with
-   those of its nested disjunctions. */
+/* A disjunction whose alternatives are still being parsed. Captures are
+   numbered in source order, so the captures in its completed alternatives
+   are first_capture..alt_capture-1. */
 typedef struct REDisjunction {
     struct REDisjunction *parent;
-    int first_alt;
-    int cur_alt;
+    int first_capture; /* capture_count when the disjunction started */
+    int alt_capture; /* capture_count when its current alternative started */
 } REDisjunction;
 
 typedef struct {
@@ -107,10 +106,6 @@ typedef struct {
     void *opaque;
     DynBuf group_names;
     REDisjunction *disjunction; /* innermost open disjunction */
-    int alt_count; /* alternatives started so far */
-    /* for each capture, the most recently started alternative when the
-       capture was parsed */
-    int capture_alt[CAPTURE_COUNT_MAX];
     union {
         char error_msg[TMP_BUF_SIZE];
         char tmp_buf[TMP_BUF_SIZE];
@@ -1841,15 +1836,15 @@ static int find_group_name(REParseState *s, const char *name, bool emit_group_in
     return n;
 }
 
-/* Whether an open disjunction started a new alternative after a capture
-   parsed while 'alt' was the latest alternative, i.e. whether the capture and
-   the parse position lie in different alternatives of that disjunction. */
-static bool is_in_other_alternative(REParseState *s, int alt)
+/* Whether the capture lies in a completed alternative of an open
+   disjunction, i.e. whether the capture and the parse position lie in
+   different alternatives of that disjunction. */
+static bool is_in_other_alternative(REParseState *s, int capture_index)
 {
     REDisjunction *d;
 
     for (d = s->disjunction; d; d = d->parent) {
-        if (d->first_alt <= alt && alt < d->cur_alt)
+        if (d->first_capture <= capture_index && capture_index < d->alt_capture)
             return true;
     }
     return false;
@@ -1872,7 +1867,7 @@ static bool is_duplicate_group_name(REParseState *s, const char *name)
     while (p < buf_end) {
         len = strlen(p);
         if (len == name_len && memcmp(name, p, name_len) == 0 &&
-            !is_in_other_alternative(s, s->capture_alt[capture_index]))
+            !is_in_other_alternative(s, capture_index))
             return true;
         p += len + LRE_GROUP_NAME_TRAILER_LEN;
         capture_index++;
@@ -2089,7 +2084,6 @@ static int re_parse_term(REParseState *s, bool is_backward_dir)
             last_atom_start = s->byte_code.size;
             last_capture_count = s->capture_count;
             capture_index = s->capture_count++;
-            s->capture_alt[capture_index] = s->alt_count - 1;
             re_emit_op_u8(s, REOP_save_start + is_backward_dir,
                           capture_index);
 
@@ -2503,7 +2497,7 @@ static int re_parse_alternatives(REParseState *s, REDisjunction *d,
 
         pos = re_emit_op_u32(s, REOP_goto, 0);
 
-        d->cur_alt = s->alt_count++;
+        d->alt_capture = s->capture_count;
 
         if (re_parse_alternative(s, is_backward_dir))
             return -1;
@@ -2527,7 +2521,7 @@ static int re_parse_disjunction(REParseState *s, bool is_backward_dir)
         return re_parse_error(s, "stack overflow");
 
     d.parent = s->disjunction;
-    d.first_alt = d.cur_alt = s->alt_count++;
+    d.first_capture = d.alt_capture = s->capture_count;
     s->disjunction = &d;
     ret = re_parse_alternatives(s, &d, is_backward_dir);
     s->disjunction = d.parent;
