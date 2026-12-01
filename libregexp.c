@@ -1748,8 +1748,11 @@ static int re_parse_captures(REParseState *s, int *phas_named_captures,
                     *phas_named_captures = 1;
                     /* potential named capture */
                     if (capture_name) {
-                        p += 3;
-                        if (re_parse_group_name(name, sizeof(name), &p) == 0) {
+                        /* re_parse_group_name leaves its pointer after the
+                           '>', where the loop's p++ would skip a character,
+                           so parse the name through a copy */
+                        const uint8_t *p1 = p + 3;
+                        if (re_parse_group_name(name, sizeof(name), &p1) == 0) {
                             if (!strcmp(name, capture_name)) {
                                 if (emit_group_index)
                                     dbuf_putc(&s->byte_code, capture_index);
