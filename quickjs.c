@@ -59097,10 +59097,7 @@ static bool js_date_parse_isostring(const uint8_t *sp, int fields[9], bool *is_l
     return sp[p] == '\0';
 }
 
-/* The first JS_TZABBR_UTC_COUNT entries name UTC itself. Like V8, a signed
-   number after one of them is a UTC offset even when no time precedes it, so
-   "12/3/2026, GMT+01:00", which Intl.DateTimeFormat produces for date fields
-   with timeZoneName "longOffset", parses. */
+/* GMT, UTC, UT, and Z must be the first entries in js_tzabbr. */
 #define JS_TZABBR_UTC_COUNT 4
 
 static struct {
@@ -59128,7 +59125,7 @@ static struct {
 };
 
 static bool string_get_tzabbr(const uint8_t *sp, int *pp, int *offset,
-                              bool *is_utc) {
+                             bool *is_utc) {
     size_t i;
 
     for (i = 0; i < countof(js_tzabbr); i++) {

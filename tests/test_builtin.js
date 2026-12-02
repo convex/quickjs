@@ -862,8 +862,7 @@ function test_date()
         assert(Date.parse(`Apr 7 2024 1:00${c}PM GMT`), NaN);
     }
 
-    /* a UTC offset may follow GMT/UTC/UT/Z without a time, as in
-       Intl.DateTimeFormat's longOffset and shortOffset output */
+    /* Intl.DateTimeFormat date-only output with longOffset and shortOffset. */
     assert(new Date('12/3/2026, GMT+01:00').toISOString(),
            '2026-12-02T23:00:00.000Z');
     assert(new Date('12/3/2026, GMT+1').toISOString(),
