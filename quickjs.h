@@ -563,6 +563,17 @@ JS_EXTERN JSRuntime *JS_GetRuntime(JSContext *ctx);
 JS_EXTERN void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj);
 JS_EXTERN JSValue JS_GetClassProto(JSContext *ctx, JSClassID class_id);
 JS_EXTERN JSValue JS_GetFunctionProto(JSContext *ctx);
+// Controls whether |ctx|'s own eval() and Function, AsyncFunction,
+// GeneratorFunction and AsyncGeneratorFunction constructors compile strings.
+// The realm of the eval or constructor being called decides, not the caller's:
+// direct eval uses the calling code's realm, and calling another realm's eval
+// or Function follows that realm's setting. When |allowed| is false they throw
+// an EvalError instead, as V8 does under
+// --disallow-code-generation-from-strings, and eval() of a non-string still
+// returns its argument. JS_Eval() and the rest of the C API keep compiling, as
+// do embedder functions that call them. A new context allows code generation
+// from strings.
+JS_EXTERN void JS_SetCodeGenerationFromStringsAllowed(JSContext *ctx, bool allowed);
 
 /* the following functions are used to select the intrinsic object to
    save memory */

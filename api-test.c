@@ -2549,6 +2549,191 @@ static void map_across_contexts(void)
     JS_FreeRuntime(rt);
 }
 
+// The cases run in a context that disallows code generation from strings.
+// Each must throw the EvalError V8 throws under
+// --disallow-code-generation-from-strings.
+static const char *const code_generation_disallowed_cases[] = {
+    "eval('1')",
+    "eval(...['1'])",
+    "(function() { 'use strict'; return eval('1') })()",
+    "(() => eval('1'))()",
+    "eval('')",
+    "eval('}')",
+    "(0, eval)('1')",
+    "eval.call(null, '1')",
+    "eval?.('1')",
+    "Function('return 1')",
+    "new Function()",
+    "new Function('a', 'b', 'return a + b')",
+    "new Function('}')",
+    "Function.prototype.constructor('')",
+    "Function.call(null, '')",
+    "Reflect.construct(Function, [''])",
+    "new (class extends Function {})('')",
+    "(async function() {}).constructor('')",
+    "(function*() {}).constructor('')",
+    "(async function*() {}).constructor('')",
+};
+
+// Each evaluates to true without compiling a string.
+static const char *const code_generation_unaffected_cases[] = {
+    "eval(42) === 42",
+    "(0, eval)(42) === 42",
+    "eval() === undefined",
+    "var o = {}; eval(o) === o",
+    "var s = new String('1'); eval(s) === s",
+    "Array.isArray(eval`1`)",
+    // the arguments are converted to strings before the check, as in V8
+    "var log = [];"
+    "try {"
+    "  new Function({toString() { log.push('a'); return 'a' }},"
+    "               {toString() { log.push('b'); return 'return a' }});"
+    "} catch (e) {}"
+    "log.join() === 'a,b'",
+    "try { new Function(Symbol()); false } catch (e) { e instanceof TypeError }",
+    "typeof eval === 'function' && typeof Function === 'function'",
+    "new RegExp('a+').test('aa') && JSON.parse('[1]')[0] === 1",
+};
+
+static bool eval_bool(JSContext *ctx, const char *code)
+{
+    JSValue ret = eval(ctx, code);
+    assert(!JS_IsException(ret));
+    assert(JS_IsBool(ret));
+    bool b = JS_ToBool(ctx, ret);
+    JS_FreeValue(ctx, ret);
+    return b;
+}
+
+static void assert_code_generation_disallowed(JSContext *ctx, const char *code)
+{
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "try { %s; false } catch (e) {"
+             "  Object.getPrototypeOf(e) === EvalError.prototype &&"
+             "  e.message === 'Code generation from strings disallowed for this context'"
+             "}", code);
+    if (!eval_bool(ctx, buf)) {
+        fprintf(stderr, "compiled despite JS_SetCodeGenerationFromStringsAllowed(false): %s\n", code);
+        assert(false);
+    }
+}
+
+static JSModuleDef *code_generation_loader(JSContext *ctx, const char *name,
+                                           void *opaque)
+{
+    static const char code[] = "export const v = 42";
+    JSValue mod = JS_Eval(ctx, code, strlen(code), name,
+                          JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(mod));
+    JSModuleDef *m = JS_VALUE_GET_PTR(mod);
+    JS_FreeValue(ctx, mod);
+    return m;
+}
+
+static void code_generation_from_strings(void)
+{
+    JSRuntime *rt = new_runtime();
+    JS_SetModuleLoaderFunc(rt, NULL, code_generation_loader, NULL);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret, global;
+    size_t i;
+
+    assert(eval_bool(ctx, "eval('1') === 1 && new Function('return 1')() === 1"));
+    assert(eval_bool(ctx, "(async function() {}).constructor('') instanceof Function"));
+
+    JS_SetCodeGenerationFromStringsAllowed(ctx, false);
+    for (i = 0; i < countof(code_generation_disallowed_cases); i++)
+        assert_code_generation_disallowed(ctx, code_generation_disallowed_cases[i]);
+    for (i = 0; i < countof(code_generation_unaffected_cases); i++) {
+        if (!eval_bool(ctx, code_generation_unaffected_cases[i])) {
+            fprintf(stderr, "failed with code generation disallowed: %s\n",
+                    code_generation_unaffected_cases[i]);
+            assert(false);
+        }
+    }
+
+    // the C API still compiles: scripts, modules, compiled functions and
+    // bytecode, and the modules a loader compiles for import()
+    ret = eval(ctx, "1 + 1");
+    assert(JS_IsNumber(ret) && 2 == JS_VALUE_GET_INT(ret));
+    global = JS_GetGlobalObject(ctx);
+    static const char this_code[] = "this === globalThis";
+    ret = JS_EvalThis(ctx, global, this_code, strlen(this_code), "<input>",
+                      JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsBool(ret) && JS_ToBool(ctx, ret));
+    JS_FreeValue(ctx, global);
+    static const char script[] = "var compiled = 7";
+    ret = JS_Eval(ctx, script, strlen(script), "<input>",
+                  JS_EVAL_TYPE_GLOBAL|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(ret));
+    size_t len = 0;
+    uint8_t *buf = JS_WriteObject(ctx, &len, ret, JS_WRITE_OBJ_BYTECODE);
+    assert(buf);
+    JS_FreeValue(ctx, ret);
+    ret = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    assert(!JS_IsException(ret));
+    ret = JS_EvalFunction(ctx, ret);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    assert(eval_bool(ctx, "compiled === 7"));
+    static const char module[] = "import {v} from 'dep'; globalThis.imported = v";
+    ret = JS_Eval(ctx, module, strlen(module), "main", JS_EVAL_TYPE_MODULE);
+    assert(JS_IsPromise(ret));
+    assert(JS_PROMISE_FULFILLED == JS_PromiseState(ctx, ret));
+    JS_FreeValue(ctx, ret);
+    assert(eval_bool(ctx, "imported === 42"));
+    static const char module_eval[] = "eval('1')";
+    ret = JS_Eval(ctx, module_eval, strlen(module_eval), "module_eval",
+                  JS_EVAL_TYPE_MODULE);
+    assert(JS_PROMISE_REJECTED == JS_PromiseState(ctx, ret));
+    global = JS_GetGlobalObject(ctx);
+    assert(1 == JS_SetPropertyStr(ctx, global, "reason", JS_PromiseResult(ctx, ret)));
+    JS_FreeValue(ctx, global);
+    JS_FreeValue(ctx, ret);
+    assert(eval_bool(ctx, "reason instanceof EvalError"));
+    ret = eval(ctx, "import('dep2')");
+    JSContext *job_ctx;
+    while (JS_ExecutePendingJob(rt, &job_ctx) > 0)
+        ;
+    assert(JS_PROMISE_FULFILLED == JS_PromiseState(ctx, ret));
+    JS_FreeValue(ctx, ret);
+
+    // the switch is per realm: the realm of the eval() or Function
+    // constructor that is called decides, and its EvalError is thrown
+    JSContext *other = JS_NewContext(rt);
+    global = JS_GetGlobalObject(other);
+    JSValue other_global = JS_GetGlobalObject(ctx);
+    assert(1 == JS_SetPropertyStr(other, global, "disallowed", other_global));
+    JS_FreeValue(other, global);
+    global = JS_GetGlobalObject(ctx);
+    other_global = JS_GetGlobalObject(other);
+    assert(1 == JS_SetPropertyStr(ctx, global, "allowed", other_global));
+    JS_FreeValue(ctx, global);
+    assert(eval_bool(ctx, "allowed.Function('return 1')() === 1"));
+    assert(eval_bool(ctx, "allowed.eval('1') === 1"));
+    assert(eval_bool(other, "Function('return 1')() === 1 && eval('1') === 1"));
+    assert(eval_bool(other,
+        "[() => disallowed.Function('return 1'),"
+        " () => disallowed.eval('1'),"
+        " () => new disallowed.Function()].every(f => {"
+        "  try { f(); return false } catch (e) {"
+        "    return e instanceof disallowed.EvalError && !(e instanceof EvalError)"
+        "  }"
+        "})"));
+    // drop the cycle between the two global objects
+    assert(eval_bool(other, "delete globalThis.disallowed"));
+    assert(eval_bool(ctx, "delete globalThis.allowed"));
+    JS_FreeContext(other);
+
+    JS_SetCodeGenerationFromStringsAllowed(ctx, true);
+    assert(eval_bool(ctx, "eval('1') === 1 && new Function('return 1')() === 1"));
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void wyhash_vectors(void)
 {
     // the hashes of the first |len| of the bytes 0, 1, 2, ...
@@ -2887,6 +3072,7 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     map_across_contexts();
+    code_generation_from_strings();
     wyhash_vectors();
     string_hash_8_and_16_bits();
     random_bytes();

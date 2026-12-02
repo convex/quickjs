@@ -632,6 +632,9 @@ struct JSContext {
     JSValue (*eval_internal)(JSContext *ctx, JSValueConst this_obj,
                              const char *input, size_t input_len,
                              const char *filename, int line, int flags, int scope_idx);
+    /* if false, this realm's eval() and Function constructors throw instead
+       of compiling a string; the C API still compiles */
+    bool code_gen_from_strings_allowed;
     void *user_opaque;
 };
 
@@ -2952,6 +2955,7 @@ JSContext *JS_NewContextRaw(JSRuntime *rt)
     ctx->error_back_trace = JS_UNDEFINED;
     ctx->error_prepare_stack = JS_UNDEFINED;
     ctx->error_stack_trace_limit = js_int32(10);
+    ctx->code_gen_from_strings_allowed = true;
     init_list_head(&ctx->loaded_modules);
     if (js_random_bytes(rt, &ctx->random_state, sizeof(ctx->random_state))) {
         JS_FreeContext(ctx);
@@ -3002,6 +3006,11 @@ void *JS_GetContextOpaque(JSContext *ctx)
 void JS_SetContextOpaque(JSContext *ctx, void *opaque)
 {
     ctx->user_opaque = opaque;
+}
+
+void JS_SetCodeGenerationFromStringsAllowed(JSContext *ctx, bool allowed)
+{
+    ctx->code_gen_from_strings_allowed = allowed;
 }
 
 /* set the new value and free the old value after (freeing the value
@@ -38759,6 +38768,20 @@ static JSValue JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
                               flags, scope_idx);
 }
 
+static JSValue JS_PRINTF_FORMAT_ATTR(2, 3) js_throw_EvalError(JSContext *ctx, JS_PRINTF_FORMAT const char *fmt, ...)
+{
+    JSValue val;
+    va_list ap;
+
+    va_start(ap, fmt);
+    val = JS_ThrowError(ctx, JS_EVAL_ERROR, fmt, ap);
+    va_end(ap);
+    return val;
+}
+
+/* Only JS reaches this, through direct and indirect eval() and the Function
+   constructors, so it is where code generation from strings is checked. As in
+   V8, a non-string argument is returned before that check. */
 static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
                              JSValueConst val, int flags, int scope_idx)
 {
@@ -38768,6 +38791,8 @@ static JSValue JS_EvalObject(JSContext *ctx, JSValueConst this_obj,
 
     if (!JS_IsString(val))
         return js_dup(val);
+    if (!ctx->code_gen_from_strings_allowed)
+        return js_throw_EvalError(ctx, "Code generation from strings disallowed for this context");
     str = JS_ToCStringLen(ctx, &len, val);
     if (!str)
         return JS_EXCEPTION;
