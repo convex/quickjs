@@ -22654,6 +22654,10 @@ typedef struct JSFunctionDef {
     int closure_var_count;
     int closure_var_size;
     JSClosureVar *closure_var;
+    uint32_t *closure_var_htab; // indexes into closure_var[], see find_closure_var_start()
+    uint32_t closure_var_htab_mask;
+    int closure_var_htab_count; // closure_var_count when the table was built
+    int closure_var_scope_obj; // first scope object, or closure_var_htab_count
 
     JumpSlot *jump_slots;
     int jump_size;
@@ -33515,6 +33519,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         JS_FreeAtom(ctx, cv->var_name);
     }
     js_free(ctx, fd->closure_var);
+    js_free(ctx, fd->closure_var_htab);
 
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
@@ -34052,6 +34057,63 @@ static int add_closure_var(JSContext *ctx, JSFunctionDef *s,
     return -1;
 }
 
+/* Return where an in-order scan of the closure variables for
+   'var_name' can start: no earlier closure variable is named
+   'var_name' or is a scope object (_var_, _arg_var_ or _with_), the
+   only entries that the scans in resolve_scope_var(),
+   instantiate_hoisted_definitions() and resolve_variables() act on.
+   That is closure_var_count when there is neither. Module code holds its top-level bindings as closure
+   variables, so a scan from 0 makes every reference to one of them,
+   or to a global, cost a pass over all of them. The table holds
+   indexes, so it survives closure_var[] being reallocated, and is
+   rebuilt when closure variables were added since it was built.
+   Returns 0 when there are too few closure variables to hash or the
+   table cannot be allocated. */
+static int find_closure_var_start(JSContext *ctx, JSFunctionDef *s,
+                                  JSAtom var_name)
+{
+    uint32_t i, m, *p;
+    JSAtom name;
+    int k;
+
+    if (s->closure_var_count < 32) // scanning fewer costs about as much
+        return 0;
+    if (s->closure_var_htab_count != s->closure_var_count) {
+        m = 1u << (32 - clz32(2 * s->closure_var_count - 1));
+        p = js_realloc_rt(ctx->rt, s->closure_var_htab, m * sizeof(*p));
+        if (!p)
+            return 0;
+        memset(p, 0xff, m * sizeof(*p));
+        m--;
+        s->closure_var_htab = p;
+        s->closure_var_htab_mask = m;
+        s->closure_var_htab_count = s->closure_var_count;
+        s->closure_var_scope_obj = s->closure_var_count;
+        for (k = 0; k < s->closure_var_count; k++) {
+            name = s->closure_var[k].var_name;
+            if ((name == JS_ATOM__var_ || name == JS_ATOM__arg_var_ ||
+                 name == JS_ATOM__with_) && k < s->closure_var_scope_obj)
+                s->closure_var_scope_obj = k;
+            // keep the first closure variable of each name
+            for (i = hash32(name);; i++) {
+                p = &s->closure_var_htab[i & m];
+                if (*p == UINT32_MAX)
+                    *p = k;
+                if (s->closure_var[*p].var_name == name)
+                    break;
+            }
+        }
+    }
+    m = s->closure_var_htab_mask;
+    for (i = hash32(var_name);; i++) {
+        p = &s->closure_var_htab[i & m];
+        if (*p == UINT32_MAX)
+            return s->closure_var_scope_obj;
+        if (s->closure_var[*p].var_name == var_name)
+            return min_int(*p, s->closure_var_scope_obj);
+    }
+}
+
 static int find_closure_var(JSContext *ctx, JSFunctionDef *s,
                             JSAtom var_name)
 {
@@ -34563,7 +34625,8 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         fd = s;
     if (var_idx < 0 && fd->is_eval) {
         int idx1;
-        for (idx1 = 0; idx1 < fd->closure_var_count; idx1++) {
+        for (idx1 = find_closure_var_start(ctx, fd, var_name);
+             idx1 < fd->closure_var_count; idx1++) {
             JSClosureVar *cv = &fd->closure_var[idx1];
             if (var_name == cv->var_name) {
                 if (fd != s) {
@@ -35391,7 +35454,8 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
            enclosing variables */
         /* If the outer function has a variable environment,
            create a property for the variable there */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        for(idx = find_closure_var_start(ctx, s, hf->var_name);
+            idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 has_closure = 2;
@@ -35587,7 +35651,8 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         int flags;
 
         /* check if global variable (XXX: simplify) */
-        for(idx = 0; idx < s->closure_var_count; idx++) {
+        for(idx = find_closure_var_start(ctx, s, hf->var_name);
+            idx < s->closure_var_count; idx++) {
             JSClosureVar *cv = &s->closure_var[idx];
             if (cv->var_name == hf->var_name) {
                 if (s->eval_type == JS_EVAL_TYPE_DIRECT &&
@@ -37593,6 +37658,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     }
     js_free(ctx, fd->closure_var);
     fd->closure_var = NULL;
+    js_free(ctx, fd->closure_var_htab);
 
     b->has_prototype = fd->has_prototype;
     b->has_simple_parameter_list = fd->has_simple_parameter_list;
