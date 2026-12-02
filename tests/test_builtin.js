@@ -534,8 +534,8 @@ function test_number()
     assert((-0.5).toFixed(0), "-1");
     assert((-1e-10).toFixed(0), "-0");
 
-    assert((1.3).toString(7), "1.2046204620462046205");
-    assert((1.3).toString(35), "1.ahhhhhhhhhm");
+    assert((1.3).toString(7), "1.204620462046204621");
+    assert((1.3).toString(35), "1.ahhhhhhhhhn");
 
     assert((123.456).toExponential(100),
            "1.2345600000000000306954461848363280296325683593750000000000000000000000000000000000000000000000000000e+2");

@@ -47367,6 +47367,132 @@ static int js_get_radix(JSContext *ctx, JSValueConst val)
     return radix;
 }
 
+/* Port of V8's DoubleToRadixCString (src/numbers/conversions.cc), so that
+   Number.prototype.toString(radix) emits the same digits as V8 for radix
+   != 10. Fractional digits stop once the remainder is within half the gap to
+   the next double, and integer digits below the double's precision are
+   written as '0'.
+
+   Copyright 2011 the V8 project authors. All rights reserved.
+
+   Redistribution and use in source and binary forms, with or without
+   modification, are permitted provided that the following conditions are
+   met:
+
+       * Redistributions of source code must retain the above copyright
+         notice, this list of conditions and the following disclaimer.
+       * Redistributions in binary form must reproduce the above
+         copyright notice, this list of conditions and the following
+         disclaimer in the documentation and/or other materials provided
+         with the distribution.
+       * Neither the name of Google Inc. nor the names of its
+         contributors may be used to endorse or promote products derived
+         from this software without specific prior written permission.
+
+   THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+   "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+   LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+   A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+   OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+   SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+   LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+   DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+   THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+   (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+   OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. */
+
+/* d >= 0 and finite. Infinity after DBL_MAX, like V8's Double::NextDouble. */
+static double js_next_double(double d)
+{
+    uint64_t bits;
+    memcpy(&bits, &d, sizeof(bits));
+    bits++;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+/* V8's Double::Exponent: the power of two scaling the 53-bit significand, so
+   a positive result means d >= 2^53. */
+static int js_double_exponent(double d)
+{
+    uint64_t bits;
+    int biased;
+    memcpy(&bits, &d, sizeof(bits));
+    biased = (bits >> 52) & 0x7ff;
+    if (biased == 0)
+        return -1074;
+    return biased - 1075;
+}
+
+/* d is finite and nonzero. 2 <= radix <= 36. */
+static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
+{
+    static const char chars[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    /* The decimal point starts in the middle: up to 1024 + 1 integer digits
+       (radix 2) to its left, up to 1074 fraction digits to its right, plus
+       the sign. */
+    enum { BUF_SIZE = 2200 };
+    char buffer[BUF_SIZE];
+    int integer_cursor = BUF_SIZE / 2;
+    int fraction_cursor = integer_cursor;
+    bool negative = d < 0;
+    double integer, fraction, delta;
+
+    if (negative)
+        d = -d;
+    integer = floor(d);
+    fraction = d - integer;
+    delta = 0.5 * (js_next_double(d) - d);
+    delta = fmax(js_next_double(0.0), delta);
+    if (fraction >= delta) {
+        buffer[fraction_cursor++] = '.';
+        do {
+            int digit;
+            fraction *= radix;
+            delta *= radix;
+            digit = (int)fraction;
+            buffer[fraction_cursor++] = chars[digit];
+            fraction -= digit;
+            /* Round half to even. */
+            if (fraction > 0.5 || (fraction == 0.5 && (digit & 1))) {
+                if (fraction + delta > 1) {
+                    /* Propagate the carry through the written digits. */
+                    for (;;) {
+                        char c;
+                        fraction_cursor--;
+                        if (fraction_cursor == BUF_SIZE / 2) {
+                            integer += 1;
+                            break;
+                        }
+                        c = buffer[fraction_cursor];
+                        digit = c > '9' ? (c - 'a' + 10) : (c - '0');
+                        if (digit + 1 < radix) {
+                            buffer[fraction_cursor++] = chars[digit + 1];
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        } while (fraction >= delta);
+    }
+
+    while (js_double_exponent(integer / radix) > 0) {
+        integer /= radix;
+        buffer[--integer_cursor] = '0';
+    }
+    do {
+        double remainder = fmod(integer, radix);
+        buffer[--integer_cursor] = chars[(int)remainder];
+        integer = (integer - remainder) / radix;
+    } while (integer > 0);
+
+    if (negative)
+        buffer[--integer_cursor] = '-';
+    return js_new_string8_len(ctx, buffer + integer_cursor,
+                              fraction_cursor - integer_cursor);
+}
+
 static JSValue js_number_toString(JSContext *ctx, JSValueConst this_val,
                                   int argc, JSValueConst *argv, int magic)
 {
@@ -47392,6 +47518,8 @@ static JSValue js_number_toString(JSContext *ctx, JSValueConst this_val,
     }
     if (JS_ToFloat64Free(ctx, &d, val))
         return JS_EXCEPTION;
+    if (base != 10 && isfinite(d) && d != 0)
+        return js_dtoa_radix(ctx, d, base);
     flags = JS_DTOA_FORMAT_FREE;
     if (base != 10)
         flags |= JS_DTOA_EXP_DISABLED;
