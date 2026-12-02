@@ -59097,31 +59097,29 @@ static bool js_date_parse_isostring(const uint8_t *sp, int fields[9], bool *is_l
     return sp[p] == '\0';
 }
 
-/* GMT, UTC, UT, and Z must be the first entries in js_tzabbr. */
-#define JS_TZABBR_UTC_COUNT 4
-
 static struct {
     char name[6];
     int16_t offset;
+    bool is_utc;    // a signed offset may follow the name, as in "GMT+1"
 } const js_tzabbr[] = {
-    { "GMT",   0 },         // Greenwich Mean Time
-    { "UTC",   0 },         // Coordinated Universal Time
-    { "UT",    0 },         // Universal Time
-    { "Z",     0 },         // Zulu Time
-    { "EDT",  -4 * 60 },    // Eastern Daylight Time
-    { "EST",  -5 * 60 },    // Eastern Standard Time
-    { "CDT",  -5 * 60 },    // Central Daylight Time
-    { "CST",  -6 * 60 },    // Central Standard Time
-    { "MDT",  -6 * 60 },    // Mountain Daylight Time
-    { "MST",  -7 * 60 },    // Mountain Standard Time
-    { "PDT",  -7 * 60 },    // Pacific Daylight Time
-    { "PST",  -8 * 60 },    // Pacific Standard Time
-    { "WET",  +0 * 60 },    // Western European Time
-    { "WEST", +1 * 60 },    // Western European Summer Time
-    { "CET",  +1 * 60 },    // Central European Time
-    { "CEST", +2 * 60 },    // Central European Summer Time
-    { "EET",  +2 * 60 },    // Eastern European Time
-    { "EEST", +3 * 60 },    // Eastern European Summer Time
+    { "GMT",   0,       true  },    // Greenwich Mean Time
+    { "UTC",   0,       true  },    // Coordinated Universal Time
+    { "UT",    0,       true  },    // Universal Time
+    { "Z",     0,       true  },    // Zulu Time
+    { "EDT",  -4 * 60,  false },    // Eastern Daylight Time
+    { "EST",  -5 * 60,  false },    // Eastern Standard Time
+    { "CDT",  -5 * 60,  false },    // Central Daylight Time
+    { "CST",  -6 * 60,  false },    // Central Standard Time
+    { "MDT",  -6 * 60,  false },    // Mountain Daylight Time
+    { "MST",  -7 * 60,  false },    // Mountain Standard Time
+    { "PDT",  -7 * 60,  false },    // Pacific Daylight Time
+    { "PST",  -8 * 60,  false },    // Pacific Standard Time
+    { "WET",  +0 * 60,  false },    // Western European Time
+    { "WEST", +1 * 60,  false },    // Western European Summer Time
+    { "CET",  +1 * 60,  false },    // Central European Time
+    { "CEST", +2 * 60,  false },    // Central European Summer Time
+    { "EET",  +2 * 60,  false },    // Eastern European Time
+    { "EEST", +3 * 60,  false },    // Eastern European Summer Time
 };
 
 static bool string_get_tzabbr(const uint8_t *sp, int *pp, int *offset,
@@ -59131,7 +59129,7 @@ static bool string_get_tzabbr(const uint8_t *sp, int *pp, int *offset,
     for (i = 0; i < countof(js_tzabbr); i++) {
         if (string_match(sp, pp, js_tzabbr[i].name)) {
             *offset = js_tzabbr[i].offset;
-            *is_utc = i < JS_TZABBR_UTC_COUNT;
+            *is_utc = js_tzabbr[i].is_utc;
             return true;
         }
     }
