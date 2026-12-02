@@ -47401,29 +47401,6 @@ static int js_get_radix(JSContext *ctx, JSValueConst val)
    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. */
 
-/* d >= 0 and finite. Infinity after DBL_MAX, like V8's Double::NextDouble. */
-static double js_next_double(double d)
-{
-    uint64_t bits;
-    memcpy(&bits, &d, sizeof(bits));
-    bits++;
-    memcpy(&d, &bits, sizeof(d));
-    return d;
-}
-
-/* V8's Double::Exponent: the power of two scaling the 53-bit significand, so
-   a positive result means d >= 2^53. */
-static int js_double_exponent(double d)
-{
-    uint64_t bits;
-    int biased;
-    memcpy(&bits, &d, sizeof(bits));
-    biased = (bits >> 52) & 0x7ff;
-    if (biased == 0)
-        return -1074;
-    return biased - 1075;
-}
-
 /* d is finite and nonzero. 2 <= radix <= 36. */
 static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
 {
@@ -47442,8 +47419,7 @@ static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
         d = -d;
     integer = floor(d);
     fraction = d - integer;
-    delta = 0.5 * (js_next_double(d) - d);
-    delta = fmax(js_next_double(0.0), delta);
+    delta = fmax(nextafter(0.0, 1.0), 0.5 * (nextafter(d, INFINITY) - d));
     if (fraction >= delta) {
         buffer[fraction_cursor++] = '.';
         do {
@@ -47477,7 +47453,7 @@ static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
         } while (fraction >= delta);
     }
 
-    while (js_double_exponent(integer / radix) > 0) {
+    while (integer / radix >= 0x1p53) {
         integer /= radix;
         buffer[--integer_cursor] = '0';
     }
