@@ -59097,6 +59097,12 @@ static bool js_date_parse_isostring(const uint8_t *sp, int fields[9], bool *is_l
     return sp[p] == '\0';
 }
 
+/* The first JS_TZABBR_UTC_COUNT entries name UTC itself. Like V8, a signed
+   number after one of them is a UTC offset even when no time precedes it, so
+   "12/3/2026, GMT+01:00", which Intl.DateTimeFormat produces for date fields
+   with timeZoneName "longOffset", parses. */
+#define JS_TZABBR_UTC_COUNT 4
+
 static struct {
     char name[6];
     int16_t offset;
@@ -59121,12 +59127,14 @@ static struct {
     { "EEST", +3 * 60 },    // Eastern European Summer Time
 };
 
-static bool string_get_tzabbr(const uint8_t *sp, int *pp, int *offset) {
+static bool string_get_tzabbr(const uint8_t *sp, int *pp, int *offset,
+                              bool *is_utc) {
     size_t i;
 
     for (i = 0; i < countof(js_tzabbr); i++) {
         if (string_match(sp, pp, js_tzabbr[i].name)) {
             *offset = js_tzabbr[i].offset;
+            *is_utc = i < JS_TZABBR_UTC_COUNT;
             return true;
         }
     }
@@ -59142,6 +59150,7 @@ static bool js_date_parse_otherstring(const uint8_t *sp,
     bool has_year = false;
     bool has_mon = false;
     bool has_time = false;
+    bool has_utc = false;
     int num_index = 0;
 
     /* initialize fields to the beginning of 2001-01-01 */
@@ -59156,8 +59165,10 @@ static bool js_date_parse_otherstring(const uint8_t *sp,
     while (string_skip_spaces(sp, &p)) {
         p_start = p;
         if ((c = sp[p]) == '+' || c == '-') {
-            if (has_time && string_get_tzoffset(sp, &p, &fields[8], false)) {
+            if ((has_time || has_utc)
+            &&  string_get_tzoffset(sp, &p, &fields[8], false)) {
                 *is_local = false;
+                has_utc = false;
             } else {
                 p++;
                 if (string_get_digits(sp, &p, &val, 1, 0)) {
@@ -59220,7 +59231,7 @@ static bool js_date_parse_otherstring(const uint8_t *sp,
                 fields[3] -= 12;
             continue;
         } else
-        if (string_get_tzabbr(sp, &p, &fields[8])) {
+        if (string_get_tzabbr(sp, &p, &fields[8], &has_utc)) {
             *is_local = false;
             continue;
         } else

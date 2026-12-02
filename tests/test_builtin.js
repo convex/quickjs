@@ -862,6 +862,26 @@ function test_date()
         assert(Date.parse(`Apr 7 2024 1:00${c}PM GMT`), NaN);
     }
 
+    /* a UTC offset may follow GMT/UTC/UT/Z without a time, as in
+       Intl.DateTimeFormat's longOffset and shortOffset output */
+    assert(new Date('12/3/2026, GMT+01:00').toISOString(),
+           '2026-12-02T23:00:00.000Z');
+    assert(new Date('12/3/2026, GMT+1').toISOString(),
+           '2026-12-02T23:00:00.000Z');
+    assert(new Date('12/3/2026 GMT-05:00').toISOString(),
+           '2026-12-03T05:00:00.000Z');
+    assert(new Date('Dec 3, 2026 GMT+0530').toISOString(),
+           '2026-12-02T18:30:00.000Z');
+    assert(new Date('12/3/2026 UTC+1').toISOString(),
+           '2026-12-02T23:00:00.000Z');
+    assert(new Date('12/3/2026 GMT -0:30').toISOString(),
+           '2026-12-03T00:30:00.000Z');
+    assert(new Date('Thu Dec 03 2026 GMT+0100').toISOString(),
+           '2026-12-02T23:00:00.000Z');
+    assert(new Date('12/3/2026, 12:04:05 AM GMT+1').toISOString(),
+           '2026-12-02T23:04:05.000Z');
+    assert(Date.parse('2026-12-03T00:04:05 GMT+01:00'), NaN);
+
     var d = new Date(1506098258091);
     assert(d.toISOString(), "2017-09-22T16:37:38.091Z");
     d.setUTCHours(18, 10, 11);
