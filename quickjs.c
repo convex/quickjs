@@ -22741,6 +22741,12 @@ typedef struct JSParseState {
     JSFunctionDef *cur_func;
     bool is_module; /* parsing a module */
     bool allow_html_comments;
+    /* see js_parse_skip_parens_token() */
+    struct JSSkipEntry *skip_tab;
+    int skip_count;
+    int skip_size;
+    int skip_idx;
+    int skip_mode;
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -25422,6 +25428,81 @@ static __exception int js_parse_seek_token(JSParseState *s, const JSParsePos *sp
     return next_token(s);
 }
 
+/* js_parse_skip_parens_token() result for a '{' or '[' token */
+typedef struct JSSkipEntry {
+    const uint8_t *ptr;
+    int parent; /* entry of the enclosing '{' or '[' while it is scanned */
+    int16_t tok;
+    uint8_t level; /* index of the bracket in the scan state */
+    uint8_t bits; /* SKIP_HAS_x, and SKIP_CLOSED once 'tok' is known */
+} JSSkipEntry;
+
+#define SKIP_CLOSED (1 << 7)
+
+/* update_token_ident() depends on the parse state only through this */
+static int js_parse_ident_mode(JSParseState *s)
+{
+    JSFunctionDef *fd = s->cur_func;
+    bool arrow_params = fd->func_type == JS_PARSE_FUNC_ARROW &&
+        !fd->in_function_body && fd->parent;
+    bool yield_kw = (fd->func_kind & JS_FUNC_GENERATOR) ||
+        (arrow_params && (fd->parent->func_kind & JS_FUNC_GENERATOR));
+    bool await_kw = s->is_module || (fd->func_kind & JS_FUNC_ASYNC) ||
+        fd->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT ||
+        (arrow_params && ((fd->parent->func_kind & JS_FUNC_ASYNC) ||
+                          fd->parent->func_type == JS_PARSE_FUNC_CLASS_STATIC_INIT));
+    return fd->is_strict_mode | (yield_kw << 1) | (await_kw << 2);
+}
+
+/* Scanning a '{' or '[' token also gives the result for each '{' and '['
+   inside it, so they are recorded in source order and reused when the
+   parser reaches them: each token of nested object and array literals is
+   then scanned once instead of once per nesting level. A result is only
+   reused when the tokens are identified in the same way. */
+static JSSkipEntry *skip_cache_find(JSParseState *s)
+{
+    JSSkipEntry *e;
+
+    if (s->skip_mode != js_parse_ident_mode(s) || JS_HasException(s->ctx))
+        return NULL;
+    while (s->skip_idx < s->skip_count &&
+           s->skip_tab[s->skip_idx].ptr < s->token.ptr) {
+        s->skip_idx++;
+    }
+    if (s->skip_idx == s->skip_count)
+        return NULL;
+    e = &s->skip_tab[s->skip_idx];
+    if (e->ptr != s->token.ptr || !(e->bits & SKIP_CLOSED))
+        return NULL;
+    return e;
+}
+
+/* return the index of the new entry, or -1 if out of memory */
+static int skip_cache_add(JSParseState *s, int parent, int level)
+{
+    JSSkipEntry *e;
+    int new_size;
+
+    if (s->skip_count >= s->skip_size) {
+        /* keep new_size * sizeof(*e) within an int, so it cannot wrap */
+        if (s->skip_size > INT_MAX / 2 / (int)sizeof(*e))
+            return -1;
+        new_size = max_int(64, s->skip_size + s->skip_size / 2);
+        e = js_realloc_rt(s->ctx->rt, s->skip_tab, new_size * sizeof(*e));
+        if (!e)
+            return -1;
+        s->skip_tab = e;
+        s->skip_size = new_size;
+    }
+    e = &s->skip_tab[s->skip_count];
+    e->ptr = s->token.ptr;
+    e->parent = parent;
+    e->tok = 0;
+    e->level = level;
+    e->bits = 0;
+    return s->skip_count++;
+}
+
 /* return true if a regexp literal is allowed after this token */
 static bool is_regexp_allowed(int tok)
 {
@@ -25457,6 +25538,8 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
 {
     char state[256];
     size_t level = 0;
+    int cur = -1; /* skip_tab entry of the innermost '{' or '[' */
+    JSSkipEntry *e;
     JSParsePos pos;
     int last_tok, tok = TOK_EOF;
     int c, tok_len, bits = 0;
@@ -25473,6 +25556,20 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         case '{':
             if (level >= sizeof(state))
                 goto done;
+            if (level == 1 && s->token.val != '(' && !no_line_terminator) {
+                e = skip_cache_find(s);
+                if (e) {
+                    tok = e->tok;
+                    bits = e->bits & ~SKIP_CLOSED;
+                    goto done;
+                }
+                s->skip_count = 0;
+                s->skip_idx = 0;
+                s->skip_mode = js_parse_ident_mode(s);
+                cur = skip_cache_add(s, -1, level);
+            } else if (cur >= 0 && s->token.val != '(') {
+                cur = skip_cache_add(s, cur, level);
+            }
             state[level++] = s->token.val;
             break;
         case ')':
@@ -25516,14 +25613,20 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
             if (level == 2) {
                 bits |= SKIP_HAS_SEMI;
             }
+            if (cur >= 0 && level == s->skip_tab[cur].level + 1)
+                s->skip_tab[cur].bits |= SKIP_HAS_SEMI;
             break;
         case TOK_ELLIPSIS:
             if (level == 2) {
                 bits |= SKIP_HAS_ELLIPSIS;
             }
+            if (cur >= 0 && level == s->skip_tab[cur].level + 1)
+                s->skip_tab[cur].bits |= SKIP_HAS_ELLIPSIS;
             break;
         case '=':
             bits |= SKIP_HAS_ASSIGNMENT;
+            if (cur >= 0)
+                s->skip_tab[cur].bits |= SKIP_HAS_ASSIGNMENT;
             break;
 
         case TOK_DIV_ASSIGN:
@@ -25552,6 +25655,15 @@ static int js_parse_skip_parens_token(JSParseState *s, int *pbits, bool no_line_
         if (next_token(s)) {
             /* XXX: should clear the exception generated by next_token() */
             break;
+        }
+        if (cur >= 0 && level == s->skip_tab[cur].level) {
+            /* first token after the closing bracket of 'cur' */
+            e = &s->skip_tab[cur];
+            e->tok = token_is_pseudo_keyword(s, JS_ATOM_of) ? TOK_OF : s->token.val;
+            e->bits |= SKIP_CLOSED;
+            cur = e->parent;
+            if (cur >= 0)
+                s->skip_tab[cur].bits |= e->bits & SKIP_HAS_ASSIGNMENT;
         }
         if (level <= 1) {
             tok = s->token.val;
@@ -38838,6 +38950,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     fd->body_scope = fd->scope_level;
 
     err = js_parse_program(s);
+    js_free_rt(ctx->rt, s->skip_tab);
     if (err) {
     fail:
         free_token(s, &s->token);
