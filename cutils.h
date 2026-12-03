@@ -1049,6 +1049,11 @@ static inline int dbuf_claim(DynBuf *s, size_t len)
         if (s->error)
             return -1;
         size = s->allocated_size + (s->allocated_size / 2);
+        /* Growth starts at 32 bytes: from an empty buffer filled a byte at a
+           time, 3/2 growth reallocates at 1, 2, 3, 4, 6, 9, 13, ... bytes, and
+           the compiler fills many small buffers (bytecode, pc2line, ...). */
+        if (size < 32)
+            size = 32;
         if (size < new_size || size < s->allocated_size) /* overflow test */
             new_allocated_size = new_size;
         else

@@ -10748,7 +10748,9 @@ static int add_fast_array_element(JSContext *ctx, JSObject *p,
         }
     }
     if (unlikely(new_len > p->u.array.u1.size)) {
-        if (expand_fast_array(ctx, p, new_len)) {
+        /* Room for at least 4 elements: from an empty array, 3/2 growth
+           reallocates at 1, 2, 3, 4, 6, ... elements. */
+        if (expand_fast_array(ctx, p, max_uint32(new_len, 4))) {
             JS_FreeValue(ctx, val);
             return -1;
         }
