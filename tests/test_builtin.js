@@ -243,7 +243,7 @@ function test_enum()
 
 function test_array()
 {
-    var a, err;
+    var a, err, n, i;
 
     a = [1, 2, 3];
     assert(a.length, 3, "array");
@@ -283,6 +283,41 @@ function test_array()
         err = true;
     }
     assert(err && a.toString() === "1,2,3,4");
+
+    var sloppySet = new Function("arr", "idx", "arr[idx] = 99;");
+    for (n = 0; n <= 6; n++) {
+        a = [];
+        for (i = 0; i < n; i++)
+            a[i] = i;
+        Object.defineProperty(a, "length", { writable: false });
+        sloppySet(a, n);
+        assert(a.length, n, "readonly_length_sloppy");
+        assert(n in a, false, "readonly_length_sloppy_in");
+        err = false;
+        try {
+            a[n] = 99;
+        } catch(e) {
+            err = (e instanceof TypeError);
+        }
+        assert(err, true, "readonly_length_strict");
+        assert(a.length, n, "readonly_length_strict_len");
+        assert(n in a, false, "readonly_length_strict_in");
+    }
+
+    a = [1, 2, 3, 4];
+    a.pop();
+    Object.defineProperty(a, "length", { writable: false });
+    sloppySet(a, 3);
+    assert(a.length, 3, "readonly_length_pop_sloppy");
+    assert(3 in a, false, "readonly_length_pop_sloppy_in");
+    err = false;
+    try {
+        a[3] = 99;
+    } catch(e) {
+        err = (e instanceof TypeError);
+    }
+    assert(err, true, "readonly_length_pop_strict");
+    assert(a.length, 3, "readonly_length_pop_strict_len");
 }
 
 function test_string()
