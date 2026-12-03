@@ -23035,7 +23035,7 @@ static __exception int js_parse_string(JSParseState *s, int sep,
                                        bool do_throw, const uint8_t *p,
                                        JSToken *token, const uint8_t **pp)
 {
-    const uint8_t *p_next;
+    const uint8_t *p_next, *p_run;
     int ret;
     uint32_t c;
     StringBuffer b_s, *b = &b_s;
@@ -23045,6 +23045,26 @@ static __exception int js_parse_string(JSParseState *s, int sep,
     if (string_buffer_init(s->ctx, b, 32))
         goto fail;
     for(;;) {
+        /* ASCII >= 0x20 other than sep, '\\' and a template's '$' stands for
+           itself */
+        p_run = p;
+        while (p < s->buf_end && *p >= 0x20 && *p < 0x80 && *p != sep &&
+               *p != '\\' && (*p != '$' || sep != '`'))
+            p++;
+        if (p - p_run == 1) {
+            /* one character costs less to append than to copy */
+            if (string_buffer_putc(b, *p_run))
+                goto fail;
+        } else if (p != p_run) {
+            /* string_buffer_putc() would throw this once the string is too
+               long, and string_buffer_write8() takes the length as an int */
+            if (p - p_run > JS_STRING_LEN_MAX - b->len) {
+                JS_ThrowRangeError(s->ctx, "invalid string length");
+                goto fail;
+            }
+            if (string_buffer_write8(b, p_run, p - p_run))
+                goto fail;
+        }
         if (p >= s->buf_end)
             goto invalid_char;
         c = *p;
@@ -23912,6 +23932,12 @@ static int json_parse_string(JSParseState *s, const uint8_t **pp)
 
         // Write batched ASCII in one call
         if (p > p_start) {
+            // string_buffer_putc() would throw this once the string is too
+            // long, and string_buffer_write8() takes the length as an int
+            if (p - p_start > JS_STRING_LEN_MAX - b->len) {
+                JS_ThrowRangeError(s->ctx, "invalid string length");
+                goto fail;
+            }
             if (string_buffer_write8(b, p_start, p - p_start))
                 goto fail;
         }
