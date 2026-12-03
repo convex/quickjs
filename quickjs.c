@@ -81,7 +81,9 @@
 #define __extension__
 #endif
 
-#ifndef NDEBUG
+/* Debug dumps cost a dump_flags check per bytecode instruction even when
+   no flag is set. QJS_DISABLE_DUMPS drops them and keeps assertions. */
+#if !defined(NDEBUG) && !defined(QJS_DISABLE_DUMPS)
 #define ENABLE_DUMPS
 #endif
 
