@@ -20335,7 +20335,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                             if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
                                 uint32_t new_len = idx + 1;
                                 array_len = JS_VALUE_GET_INT(p->prop[0].u.value);
-                                if (likely(new_len <= p->u.array.u1.size)) {
+                                if (likely(new_len <= p->u.array.u1.size &&
+                                           (new_len <= array_len ||
+                                            (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE)))) {
                                     p->u.array.u.values[idx] = val;
                                     p->u.array.count = new_len;
                                     if (new_len > array_len)
