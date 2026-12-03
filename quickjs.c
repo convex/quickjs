@@ -23721,10 +23721,21 @@ static __exception int next_token(JSParseState *s)
     case '$':
         /* identifier */
         s->mark = p;
-        p++;
         ident_has_escape = false;
+        p_next = p + 1;
+        while (*p_next < 0x80 && lre_js_is_ident_next(*p_next))
+            p_next++;
+        if (*p_next >= 0x80 || *p_next == '\\') {
+            p++;
+            goto has_ident;
+        }
+        /* a pure ASCII identifier: make the atom from the source text */
+        atom = JS_NewAtomLen(s->ctx, (const char *)p, p_next - p);
+        p = p_next;
+        goto got_ident;
     has_ident:
         atom = parse_ident(s, &p, &ident_has_escape, c, false);
+    got_ident:
         if (atom == JS_ATOM_NULL)
             goto fail;
         s->token.u.ident.atom = atom;
