@@ -47367,11 +47367,8 @@ static int js_get_radix(JSContext *ctx, JSValueConst val)
     return radix;
 }
 
-/* Port of V8's DoubleToRadixCString (src/numbers/conversions.cc), so that
-   Number.prototype.toString(radix) emits the same digits as V8 for radix
-   != 10. Fractional digits stop once the remainder is within half the gap to
-   the next double, and integer digits below the double's precision are
-   written as '0'.
+/* Port of V8's DoubleToRadixCString (src/numbers/conversions.cc) for
+   compatible Number.prototype.toString(radix) output.
 
    Copyright 2011 the V8 project authors. All rights reserved.
 
@@ -47405,9 +47402,8 @@ static int js_get_radix(JSContext *ctx, JSValueConst val)
 static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
 {
     static const char chars[] = "0123456789abcdefghijklmnopqrstuvwxyz";
-    /* The decimal point starts in the middle: up to 1024 + 1 integer digits
-       (radix 2) to its left, up to 1074 fraction digits to its right, plus
-       the sign. */
+    /* Radix 2 needs room for up to 1025 integer digits and a sign on the
+       left of the decimal point, and 1074 fraction digits on the right. */
     enum { BUF_SIZE = 2200 };
     char buffer[BUF_SIZE];
     int integer_cursor = BUF_SIZE / 2;
@@ -47419,6 +47415,7 @@ static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
         d = -d;
     integer = floor(d);
     fraction = d - integer;
+    /* Half the gap to the next double, clamped to the smallest subnormal. */
     delta = fmax(nextafter(0.0, 1.0), 0.5 * (nextafter(d, INFINITY) - d));
     if (fraction >= delta) {
         buffer[fraction_cursor++] = '.';
@@ -47430,29 +47427,28 @@ static JSValue js_dtoa_radix(JSContext *ctx, double d, int radix)
             buffer[fraction_cursor++] = chars[digit];
             fraction -= digit;
             /* Round half to even. */
-            if (fraction > 0.5 || (fraction == 0.5 && (digit & 1))) {
-                if (fraction + delta > 1) {
-                    /* Propagate the carry through the written digits. */
-                    for (;;) {
-                        char c;
-                        fraction_cursor--;
-                        if (fraction_cursor == BUF_SIZE / 2) {
-                            integer += 1;
-                            break;
-                        }
-                        c = buffer[fraction_cursor];
-                        digit = c > '9' ? (c - 'a' + 10) : (c - '0');
-                        if (digit + 1 < radix) {
-                            buffer[fraction_cursor++] = chars[digit + 1];
-                            break;
-                        }
+            if ((fraction > 0.5 || (fraction == 0.5 && (digit & 1))) &&
+                fraction + delta > 1) {
+                for (;;) {
+                    char c;
+                    fraction_cursor--;
+                    if (fraction_cursor == BUF_SIZE / 2) {
+                        integer += 1;
+                        break;
                     }
-                    break;
+                    c = buffer[fraction_cursor];
+                    digit = c > '9' ? (c - 'a' + 10) : (c - '0');
+                    if (digit + 1 < radix) {
+                        buffer[fraction_cursor++] = chars[digit + 1];
+                        break;
+                    }
                 }
+                break;
             }
         } while (fraction >= delta);
     }
 
+    /* Integer digits below the double's precision are zero. */
     while (integer / radix >= 0x1p53) {
         integer /= radix;
         buffer[--integer_cursor] = '0';
