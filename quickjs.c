@@ -22645,6 +22645,9 @@ typedef struct JSFunctionDef {
     int global_var_count;
     int global_var_size;
     JSGlobalVar *global_vars;
+    uint32_t *global_var_htab; // indexes into global_vars[], see find_global_var()
+    uint32_t global_var_htab_mask;
+    int global_var_htab_count; // global_vars[] entries in the table
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
@@ -24628,21 +24631,75 @@ static int find_var_in_child_scope(JSContext *ctx, JSFunctionDef *fd,
 }
 
 
-static JSGlobalVar *find_global_var(JSFunctionDef *fd, JSAtom name)
+/* Global code, module code and sloppy direct eval code hold their
+   top-level declarations in global_vars[], and each declaration first
+   looks its name up there, so with a linear scan, declaring n names
+   costs n^2/2 comparisons. Once there are 32 or more, index them by
+   name. The table maps each name to its first global variable, the
+   one the scan finds. global_vars[] only grows while parsing, so
+   entries added since the previous lookup are inserted on the next
+   one, and the table is rebuilt twice as large when they would fill
+   more than half of it. It holds indexes, so it survives
+   global_vars[] being reallocated. When it cannot be allocated, the
+   lookup falls back to the scan. */
+static JSGlobalVar *find_global_var(JSContext *ctx, JSFunctionDef *fd,
+                                    JSAtom name)
 {
+    uint32_t h, m, *p;
+    JSAtom name1;
     int i;
+
+    if (fd->global_var_count < 32) // scanning fewer costs about as much
+        goto scan;
+    if (fd->global_var_count > INT_MAX / 2) // 2 * count must fit in an int
+        goto scan;
+    if (fd->global_var_htab_count != fd->global_var_count) {
+        m = fd->global_var_htab_mask;
+        if (!fd->global_var_htab || 2 * fd->global_var_count > m + 1) {
+            m = 1u << (32 - clz32(2 * fd->global_var_count - 1));
+            p = js_realloc_rt(ctx->rt, fd->global_var_htab, m * sizeof(*p));
+            if (!p)
+                goto scan;
+            memset(p, 0xff, m * sizeof(*p));
+            m--;
+            fd->global_var_htab = p;
+            fd->global_var_htab_mask = m;
+            fd->global_var_htab_count = 0;
+        }
+        for (i = fd->global_var_htab_count; i < fd->global_var_count; i++) {
+            name1 = fd->global_vars[i].var_name;
+            // keep the first global variable of each name
+            for (h = hash32(name1);; h++) {
+                p = &fd->global_var_htab[h & m];
+                if (*p == UINT32_MAX)
+                    *p = i;
+                if (fd->global_vars[*p].var_name == name1)
+                    break;
+            }
+        }
+        fd->global_var_htab_count = fd->global_var_count;
+    }
+    m = fd->global_var_htab_mask;
+    for (h = hash32(name);; h++) {
+        p = &fd->global_var_htab[h & m];
+        if (*p == UINT32_MAX)
+            return NULL;
+        if (fd->global_vars[*p].var_name == name)
+            return &fd->global_vars[*p];
+    }
+ scan:
     for(i = 0; i < fd->global_var_count; i++) {
         JSGlobalVar *hf = &fd->global_vars[i];
         if (hf->var_name == name)
             return hf;
     }
     return NULL;
-
 }
 
-static JSGlobalVar *find_lexical_global_var(JSFunctionDef *fd, JSAtom name)
+static JSGlobalVar *find_lexical_global_var(JSContext *ctx, JSFunctionDef *fd,
+                                            JSAtom name)
 {
-    JSGlobalVar *hf = find_global_var(fd, name);
+    JSGlobalVar *hf = find_global_var(ctx, fd, name);
     if (hf && hf->is_lexical)
         return hf;
     else
@@ -24662,7 +24719,7 @@ static int find_lexical_decl(JSContext *ctx, JSFunctionDef *fd, JSAtom name,
     }
 
     if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_GLOBAL) {
-        if (find_lexical_global_var(fd, name))
+        if (find_lexical_global_var(ctx, fd, name))
             return GLOBAL_VAR_OFFSET;
     }
     return -1;
@@ -24933,7 +24990,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
 
         if (fd->is_global_var) {
             JSGlobalVar *hf;
-            hf = find_global_var(fd, name);
+            hf = find_global_var(ctx, fd, name);
             if (hf && is_child_scope(ctx, fd, hf->scope_level,
                                      fd->scope_level)) {
                 return js_parse_error(s, "invalid redefinition of global identifier");
@@ -24985,7 +25042,7 @@ static int define_var(JSParseState *s, JSFunctionDef *fd, JSAtom name,
         }
         if (fd->is_global_var) {
             JSGlobalVar *hf;
-            hf = find_global_var(fd, name);
+            hf = find_global_var(ctx, fd, name);
             if (hf && hf->is_lexical && hf->scope_level == fd->scope_level &&
                 fd->eval_type == JS_EVAL_TYPE_MODULE) {
                 goto invalid_lexical_redefinition;
@@ -33522,6 +33579,7 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
         JS_FreeAtom(ctx, fd->global_vars[i].var_name);
     }
     js_free(ctx, fd->global_vars);
+    js_free(ctx, fd->global_var_htab);
 
     for(i = 0; i < fd->closure_var_count; i++) {
         JSClosureVar *cv = &fd->closure_var[i];
@@ -35548,6 +35606,9 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
     s->global_vars = NULL;
     s->global_var_count = 0;
     s->global_var_size = 0;
+    js_free(ctx, s->global_var_htab);
+    s->global_var_htab = NULL;
+    s->global_var_htab_count = 0;
 }
 
 static int skip_dead_code(JSFunctionDef *s, const uint8_t *bc_buf, int bc_len,
@@ -37996,7 +38057,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
     if (fd->is_eval && fd->eval_type == JS_EVAL_TYPE_MODULE &&
         (func_type == JS_PARSE_FUNC_STATEMENT || func_type == JS_PARSE_FUNC_VAR)) {
         JSGlobalVar *hf;
-        hf = find_global_var(fd, func_name);
+        hf = find_global_var(ctx, fd, func_name);
         /* XXX: should check scope chain */
         if (hf && hf->scope_level == fd->scope_level) {
             js_parse_error(s, "invalid redefinition of global identifier in module code");
@@ -38022,7 +38083,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* avoid creating a lexical variable in the global
                scope. XXX: check annex B */
             JSGlobalVar *hf;
-            hf = find_global_var(fd, func_name);
+            hf = find_global_var(ctx, fd, func_name);
             /* XXX: should check scope chain */
             if (hf && hf->scope_level == fd->scope_level) {
                 js_parse_error(s, "invalid redefinition of global identifier");
