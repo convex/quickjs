@@ -2919,6 +2919,55 @@ static bool eval_bool(JSContext *ctx, const char *code)
     return b;
 }
 
+// An index accessor on Object.prototype must reach appends to arrays whose
+// Array.prototype belongs to a context that was freed, or that
+// JS_SetClassProto replaced.
+static void array_append_detached_prototypes(void)
+{
+    static const char check[] =
+        "Object.defineProperty(op, 2, { get() { return 'G'; } });"
+        "a[2] = 'x';"
+        "var b = Object.setPrototypeOf([0, 1], Object.getPrototypeOf(a));"
+        "var threw = false;"
+        "try { Array.prototype.push.call(b, 'y'); } catch (e) { threw = e instanceof TypeError; }"
+        "!Object.hasOwn(a, 2) && a[2] === 'G' && a.length === 2 && threw && b.length === 2";
+    JSContext *ctx, *ctx1;
+    JSValue global, arr;
+    JSRuntime *rt;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    ctx1 = JS_NewContext(rt);
+    global = JS_GetGlobalObject(ctx);
+    assert(1 == JS_SetPropertyStr(ctx, global, "a", eval(ctx1, "[0, 1]")));
+    JS_FreeValue(ctx, global);
+    // with every function gone from its prototypes, ctx1 can be freed while
+    // they live on
+    assert(eval_bool(ctx,
+        "var op = Object.getPrototypeOf(Object.getPrototypeOf(a));"
+        "for (var o of [Object.getPrototypeOf(a), op])"
+        "  for (var k of Reflect.ownKeys(o))"
+        "    if (k !== 'length') delete o[k];"
+        "true"));
+    JS_FreeContext(ctx1);
+    JS_RunGC(rt);
+    assert(eval_bool(ctx, check));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    global = JS_GetGlobalObject(ctx);
+    arr = eval(ctx, "[0, 1]");
+    JS_SetClassProto(ctx, JS_GetClassID(arr), JS_NewObject(ctx));
+    assert(1 == JS_SetPropertyStr(ctx, global, "a", arr));
+    JS_FreeValue(ctx, global);
+    assert(eval_bool(ctx, "var op = Object.prototype; true"));
+    assert(eval_bool(ctx, check));
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void assert_code_generation_disallowed(JSContext *ctx, const char *code)
 {
     char buf[512];
@@ -3591,6 +3640,7 @@ int main(void)
     new_context_low_memory();
     json_stringify_oom();
     map_across_contexts();
+    array_append_detached_prototypes();
     code_generation_from_strings();
     wyhash_vectors();
     string_hash_8_and_16_bits();
