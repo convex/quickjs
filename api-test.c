@@ -1468,6 +1468,53 @@ static void large_allocation_accounting(void)
     JS_FreeRuntime(rt);
 }
 
+// Nested functions share one copy of their script's source text, so
+// JS_ComputeMemoryUsage() must count it once rather than once per level.
+static void function_source_accounting(void)
+{
+    enum { depth = 32, padding = 64 * 1024 };
+    JSMemoryUsage stats1, stats2;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue fn, ret;
+    char *src, *p;
+    int i;
+
+    src = malloc(depth * 32 + padding + 64);
+    assert(src);
+    p = src;
+    for (i = 0; i < depth; i++)
+        p += sprintf(p, "function f%d() { ", i);
+    p += sprintf(p, "/*");
+    memset(p, 'x', padding);
+    p += padding;
+    p += sprintf(p, "*/ return 1; ");
+    for (i = 0; i < depth; i++)
+        p += sprintf(p, "}");
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    fn = JS_Eval(ctx, src, p - src, "<input>",
+                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(fn));
+    JS_ComputeMemoryUsage(rt, &stats1);
+    JS_ComputeMemoryUsage(rt, &stats2);
+    assert(stats1.js_func_size == stats2.js_func_size);
+    assert(stats1.js_func_size > padding);
+    assert(stats1.js_func_size < 2 * padding);
+
+    ret = JS_EvalFunction(ctx, fn);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, "f0.toString().length");
+    assert(JS_VALUE_GET_TAG(ret) == JS_TAG_INT);
+    assert(JS_VALUE_GET_INT(ret) == p - src);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(src);
+}
+
 static void backtrace_oom_current_exception(void)
 {
     static const char setup_code[] =
@@ -3566,6 +3613,7 @@ int main(void)
     new_errors();
     dom_exception_added_twice();
     large_allocation_accounting();
+    function_source_accounting();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
     proxy_own_keys_huge_length();

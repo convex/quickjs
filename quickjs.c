@@ -347,6 +347,9 @@ typedef struct JSClass {
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
+    /* bumped by each JS_ComputeMemoryUsage() so it counts each
+       JSSourceBuf once however many functions share it */
+    uint32_t mem_usage_gen;
     JSArenaState arena_state;
     const char *rt_info;
 
@@ -884,6 +887,48 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
+/* Source text shared by the functions compiled from one run of a
+   script's text (see js_new_source_segments()), or read from one entry
+   of a serialized source table. Each function holds a reference and its
+   own range of `data`, so nested functions do not each copy the text of
+   the functions they enclose. */
+typedef struct JSSourceBuf {
+    int ref_count;
+    /* JSRuntime.mem_usage_gen of the last JS_ComputeMemoryUsage() that
+       counted this buffer */
+    uint32_t mem_usage_gen;
+    uint32_t len;
+    char data[]; /* UTF-8, with data[len] == '\0' */
+} JSSourceBuf;
+
+static JSSourceBuf *js_new_source_buf(JSContext *ctx, const void *data,
+                                      uint32_t len)
+{
+    JSSourceBuf *sb;
+
+    sb = js_malloc(ctx, sizeof(*sb) + len + 1);
+    if (!sb)
+        return NULL;
+    sb->ref_count = 1;
+    sb->mem_usage_gen = 0;
+    sb->len = len;
+    memcpy(sb->data, data, len);
+    sb->data[len] = '\0';
+    return sb;
+}
+
+static inline JSSourceBuf *js_dup_source_buf(JSSourceBuf *sb)
+{
+    sb->ref_count++;
+    return sb;
+}
+
+static void js_free_source_buf(JSRuntime *rt, JSSourceBuf *sb)
+{
+    if (sb && --sb->ref_count == 0)
+        js_free_rt(rt, sb);
+}
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t is_strict_mode : 1;
@@ -921,11 +966,19 @@ typedef struct JSFunctionBytecode {
     JSAtom filename;
     int line_num;
     int col_num;
-    int source_len;
     int pc2line_len;
     uint8_t *pc2line_buf;
-    char *source;
+    /* the function's source text is source_buf->data[source_off ..
+       source_off + source_len); source_buf is NULL without source */
+    JSSourceBuf *source_buf;
+    uint32_t source_off;
+    int source_len;
 } JSFunctionBytecode;
+
+static inline const char *js_function_source(const JSFunctionBytecode *b)
+{
+    return b->source_buf ? b->source_buf->data + b->source_off : NULL;
+}
 
 typedef struct JSBoundFunction {
     JSValue func_obj;
@@ -7902,6 +7955,7 @@ typedef struct JSMemoryUsage_helper {
     int64_t js_func_code_size;
     int64_t js_func_pc2line_count;
     int64_t js_func_pc2line_size;
+    uint32_t mem_usage_gen;
 } JSMemoryUsage_helper;
 
 static void compute_value_size(JSValue val, JSMemoryUsage_helper *hp);
@@ -7939,7 +7993,11 @@ static void compute_bytecode_size(JSFunctionBytecode *b, JSMemoryUsage_helper *h
         hp->js_func_code_size += b->byte_code_len;
     }
     memory_used_count++;
-    js_func_size += b->source_len + 1;
+    if (b->source_buf && b->source_buf->mem_usage_gen != hp->mem_usage_gen) {
+        b->source_buf->mem_usage_gen = hp->mem_usage_gen;
+        memory_used_count++;
+        js_func_size += sizeof(*b->source_buf) + b->source_buf->len + 1;
+    }
     if (b->pc2line_len) {
         memory_used_count++;
         hp->js_func_pc2line_count += 1;
@@ -7968,6 +8026,10 @@ void JS_ComputeMemoryUsage(JSRuntime *rt, JSMemoryUsage *s)
     int i;
     JSMemoryUsage_helper mem = { 0 }, *hp = &mem;
 
+    /* 0 is the generation of buffers no call has counted yet */
+    if (++rt->mem_usage_gen == 0)
+        rt->mem_usage_gen = 1;
+    hp->mem_usage_gen = rt->mem_usage_gen;
     memset(s, 0, sizeof(*s));
     s->malloc_count = rt->malloc_state.malloc_count;
     s->malloc_size = rt->malloc_state.malloc_size;
@@ -22903,11 +22965,56 @@ typedef struct JSFunctionDef {
     int col_num;
     DynBuf pc2line;
 
-    char *source;  /* raw source, utf-8 encoded */
+    /* the function's source text is the parser input range
+       [source_off, source_off + source_len) when has_source is set */
+    bool has_source;
+    uint32_t source_off;
     int source_len;
+    /* borrowed from __JS_EvalInternal() while js_create_function() runs */
+    const struct JSSourceSegments *source_segs;
 
     JSModuleDef *module; /* != NULL when parsing a module */
 } JSFunctionDef;
+
+/* A copy of the parser input from offset `start`, covering one run of
+   function source text */
+typedef struct JSSourceSegment {
+    uint32_t start;
+    JSSourceBuf *buf;
+} JSSourceSegment;
+
+/* The segments of one script, sorted by start and disjoint */
+typedef struct JSSourceSegments {
+    JSSourceSegment *tab;
+    int count;
+} JSSourceSegments;
+
+/* The segment holding the function source that starts at parser input
+   offset `off` */
+static const JSSourceSegment *js_find_source_segment(const JSSourceSegments *segs,
+                                                     uint32_t off)
+{
+    int lo = 0, hi = segs->count - 1, mid;
+
+    while (lo < hi) {
+        mid = (lo + hi + 1) / 2;
+        if (segs->tab[mid].start <= off)
+            lo = mid;
+        else
+            hi = mid - 1;
+    }
+    return &segs->tab[lo];
+}
+
+static inline __maybe_unused const char *js_function_def_source(const JSFunctionDef *fd)
+{
+    const JSSourceSegment *seg;
+
+    if (!fd->has_source || !fd->source_segs)
+        return NULL;
+    seg = js_find_source_segment(fd->source_segs, fd->source_off);
+    return seg->buf->data + (fd->source_off - seg->start);
+}
 
 typedef struct JSToken {
     int val;
@@ -22934,6 +23041,11 @@ typedef struct JSToken {
         } regexp;
     } u;
 } JSToken;
+
+typedef struct JSSourceRange {
+    uint32_t start;
+    uint32_t end;
+} JSSourceRange;
 
 typedef struct JSParseState {
     JSContext *ctx;
@@ -22962,6 +23074,10 @@ typedef struct JSParseState {
     int skip_size;
     int skip_idx;
     int skip_mode;
+    /* every range passed to js_parse_set_func_source() */
+    JSSourceRange *func_sources;
+    int func_source_count;
+    int func_source_size;
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -26299,6 +26415,26 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           int line_num,
                                           int col_num);
 
+/* Record [start, end) of the parser input as the source text of `fd`.
+   js_new_source_segments() copies the text once after parsing. */
+static int js_parse_set_func_source(JSParseState *s, JSFunctionDef *fd,
+                                    const uint8_t *start, const uint8_t *end)
+{
+    JSSourceRange *r;
+
+    if (js_resize_array(s->ctx, (void **)&s->func_sources,
+                        sizeof(s->func_sources[0]), &s->func_source_size,
+                        s->func_source_count + 1))
+        return -1;
+    r = &s->func_sources[s->func_source_count++];
+    r->start = start - s->buf_start;
+    r->end = end - s->buf_start;
+    fd->has_source = true;
+    fd->source_off = r->start;
+    fd->source_len = r->end - r->start;
+    return 0;
+}
+
 static __exception int js_parse_class_default_ctor(JSParseState *s,
                                                    bool has_super,
                                                    JSFunctionDef **pfd)
@@ -26767,10 +26903,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
     put_u32(fd->byte_code.buf + ctor_cpool_offset, ctor_fd->parent_cpool_idx);
 
     /* store the class source code in the constructor. */
-    js_free(ctx, ctor_fd->source);
-    ctor_fd->source_len = s->buf_ptr - class_start_ptr;
-    ctor_fd->source = js_strndup(ctx, (const char *)class_start_ptr, ctor_fd->source_len);
-    if (!ctor_fd->source)
+    if (js_parse_set_func_source(s, ctor_fd, class_start_ptr, s->buf_ptr))
         goto fail;
 
     /* consume the '}' */
@@ -34072,7 +34205,6 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     JS_FreeAtom(ctx, fd->filename);
     dbuf_free(&fd->pc2line);
 
-    js_free(ctx, fd->source);
 
     if (fd->parent) {
         /* remove in parent list */
@@ -34409,7 +34541,7 @@ static __maybe_unused void dump_single_byte_code(JSContext *ctx,
 
 static __maybe_unused void print_func_name(JSFunctionBytecode *b)
 {
-    print_lines(b->source, 0, 1);
+    print_lines(js_function_source(b), 0, 1);
 }
 
 static __maybe_unused void dump_pc2line(JSContext *ctx,
@@ -34558,7 +34690,7 @@ static __maybe_unused void js_dump_function_bytecode(JSContext *ctx, JSFunctionB
                    b->vardefs ? b->vardefs + b->arg_count : NULL, b->var_count,
                    b->closure_var, b->closure_var_count,
                    b->cpool, b->cpool_count,
-                   b->source, b->line_num, NULL, b, 0);
+                   js_function_source(b), b->line_num, NULL, b, 0);
 #ifdef ENABLE_DUMPS // JS_DUMP_BYTECODE_PC2LINE
     if (check_dump_flag(ctx->rt, JS_DUMP_BYTECODE_PC2LINE))
         dump_pc2line(ctx, b->pc2line_buf, b->pc2line_len, b->line_num, b->col_num);
@@ -38099,6 +38231,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
         fd1 = list_entry(el, JSFunctionDef, link);
         cpool_idx = fd1->parent_cpool_idx;
+        fd1->source_segs = fd->source_segs;
         func_obj = js_create_function(ctx, fd1);
         if (JS_IsException(func_obj))
             goto fail;
@@ -38113,7 +38246,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         dump_byte_code(ctx, 1, fd->byte_code.buf, fd->byte_code.size,
                        fd->args, fd->arg_count, fd->vars, fd->var_count,
                        fd->closure_var, fd->closure_var_count,
-                       fd->cpool, fd->cpool_count, fd->source, fd->line_num,
+                       fd->cpool, fd->cpool_count, js_function_def_source(fd), fd->line_num,
                        fd->label_slots, NULL, 0);
         printf("\n");
     }
@@ -38130,7 +38263,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         dump_byte_code(ctx, 2, fd->byte_code.buf, fd->byte_code.size,
                        fd->args, fd->arg_count, fd->vars, fd->var_count,
                        fd->closure_var, fd->closure_var_count,
-                       fd->cpool, fd->cpool_count, fd->source, fd->line_num,
+                       fd->cpool, fd->cpool_count, js_function_def_source(fd), fd->line_num,
                        fd->label_slots, NULL, 0);
         printf("\n");
     }
@@ -38202,8 +38335,13 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     if (!b->pc2line_buf)
         b->pc2line_buf = fd->pc2line.buf;
     b->pc2line_len = fd->pc2line.size;
-    b->source = fd->source;
-    b->source_len = fd->source_len;
+    if (fd->has_source && fd->source_segs) {
+        const JSSourceSegment *seg;
+        seg = js_find_source_segment(fd->source_segs, fd->source_off);
+        b->source_buf = js_dup_source_buf(seg->buf);
+        b->source_off = fd->source_off - seg->start;
+        b->source_len = fd->source_len;
+    }
 
     if (fd->scopes != fd->def_scope_array)
         js_free(ctx, fd->scopes);
@@ -38278,7 +38416,7 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     JS_FreeAtomRT(rt, b->inferred_name);
     JS_FreeAtomRT(rt, b->filename);
     js_free_rt(rt, b->pc2line_buf);
-    js_free_rt(rt, b->source);
+    js_free_source_buf(rt, b->source_buf);
 
     remove_gc_object(&b->header);
     if (rt->gc_phase == JS_GC_PHASE_REMOVE_CYCLES && JS_REF_COUNT(b) != 0) {
@@ -38880,9 +39018,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             /* save the function source code */
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
-            fd->source_len = s->last_ptr - ptr;
-            fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-            if (!fd->source)
+            if (js_parse_set_func_source(s, fd, ptr, s->last_ptr))
                 goto fail;
 
             goto done;
@@ -38918,9 +39054,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
         }
 
         /* save the function source code */
-        fd->source_len = s->buf_ptr - ptr;
-        fd->source = js_strndup(ctx, (const char *)ptr, fd->source_len);
-        if (!fd->source)
+        if (js_parse_set_func_source(s, fd, ptr, s->buf_ptr))
             goto fail;
 
         if (next_token(s)) {
@@ -39244,6 +39378,72 @@ JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 
 #ifndef QJS_DISABLE_PARSER
 
+static int js_source_range_cmp(const void *a, const void *b, void *opaque)
+{
+    uint32_t sa = ((const JSSourceRange *)a)->start;
+    uint32_t sb = ((const JSSourceRange *)b)->start;
+    return (sa > sb) - (sa < sb);
+}
+
+static void js_free_source_segments(JSRuntime *rt, JSSourceSegments *segs)
+{
+    int i;
+
+    for (i = 0; i < segs->count; i++)
+        js_free_source_buf(rt, segs->tab[i].buf);
+    js_free_rt(rt, segs->tab);
+    segs->tab = NULL;
+    segs->count = 0;
+}
+
+/* Function sources nest or are disjoint. Copy each run of them from the
+   parser input once, so nested functions share text while the text
+   between top-level functions (e.g. a large data literal) is not kept.
+   Runs closer than this many bytes share one segment, which costs less
+   than a separate allocation. */
+#define JS_SOURCE_SEGMENT_GAP 256
+
+static int js_new_source_segments(JSContext *ctx, JSParseState *s,
+                                  JSSourceSegments *segs)
+{
+    JSSourceRange *ranges = s->func_sources;
+    uint32_t start, end;
+    int i, j, n = s->func_source_count;
+
+    segs->tab = NULL;
+    segs->count = 0;
+    if (n == 0)
+        return 0;
+    segs->tab = js_malloc(ctx, n * sizeof(*segs->tab));
+    if (!segs->tab)
+        return -1;
+    /* ranges are recorded as functions end, so inner functions come
+       before the functions enclosing them */
+    rqsort(ranges, n, sizeof(*ranges), js_source_range_cmp, NULL);
+    for (i = 0; i < n; i = j) {
+        start = ranges[i].start;
+        end = ranges[i].end;
+        for (j = i + 1; j < n && ranges[j].start <= end + JS_SOURCE_SEGMENT_GAP; j++)
+            end = max_uint32(end, ranges[j].end);
+        segs->tab[segs->count].start = start;
+        segs->tab[segs->count].buf =
+            js_new_source_buf(ctx, s->buf_start + start, end - start);
+        if (!segs->tab[segs->count].buf)
+            goto fail;
+        segs->count++;
+    }
+    if (segs->count < n) {
+        JSSourceSegment *tab;
+        tab = js_realloc(ctx, segs->tab, segs->count * sizeof(*segs->tab));
+        if (tab)
+            segs->tab = tab;
+    }
+    return 0;
+ fail:
+    js_free_source_segments(ctx->rt, segs);
+    return -1;
+}
+
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
 /* `export_name` and `input` may be pure ASCII or UTF-8 encoded */
 static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
@@ -39258,6 +39458,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     JSFunctionBytecode *b;
     JSFunctionDef *fd;
     JSModuleDef *m;
+    JSSourceSegments source_segs;
     bool is_strict_mode;
 
     js_parse_init(ctx, s, input, input_len, filename, line);
@@ -39329,6 +39530,7 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     js_free_rt(ctx->rt, s->skip_tab);
     if (err) {
     fail:
+        js_free_rt(ctx->rt, s->func_sources);
         free_token(s, &s->token);
         js_free_function_def(ctx, fd);
         goto fail1;
@@ -39337,8 +39539,14 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (m != NULL)
         m->has_tla = fd->has_await;
 
+    if (js_new_source_segments(ctx, s, &source_segs))
+        goto fail;
+    js_free_rt(ctx->rt, s->func_sources);
+    s->func_sources = NULL;
+    fd->source_segs = &source_segs;
     /* create the function object and all the enclosed functions */
     fun_obj = js_create_function(ctx, fd);
+    js_free_source_segments(ctx->rt, &source_segs);
     if (JS_IsException(fun_obj))
         goto fail1;
     /* Could add a flag to avoid resolution if necessary */
@@ -39620,7 +39828,15 @@ typedef enum BCTagEnum {
     BC_TAG_SYMBOL,
 } BCTagEnum;
 
-#define BC_VERSION 32
+#define BC_VERSION 33
+
+/* A source buffer referenced by written functions. Only the span
+   [start, end) that those functions cover is written. */
+typedef struct BCSourceEntry {
+    JSSourceBuf *buf;
+    uint32_t start;
+    uint32_t end;
+} BCSourceEntry;
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -39639,6 +39855,13 @@ typedef struct BCWriterState {
     uint8_t **sab_tab;
     int sab_tab_len;
     int sab_tab_size;
+    /* source table, written once after the atom table */
+    BCSourceEntry *source_tab;
+    int source_tab_count;
+    int source_tab_size;
+    /* open addressing from JSSourceBuf pointer to source_tab index + 1 */
+    int *source_hash;
+    int source_hash_size; /* 0 or a power of 2 */
     /* list of referenced objects (used if allow_reference = true) */
     JSObjectList object_list;
 } BCWriterState;
@@ -39899,6 +40122,64 @@ static int JS_WriteBigInt(BCWriterState *s, JSValueConst obj)
 
 static int JS_WriteObjectRec(BCWriterState *s, JSValueConst obj);
 
+static uint32_t bc_source_hash(const JSSourceBuf *buf, int hash_size)
+{
+    uint64_t h = (uintptr_t)buf * UINT64_C(0x9e3779b97f4a7c15);
+    return (h >> 32) & (hash_size - 1);
+}
+
+/* Return the slot of `buf` in s->source_hash, or of the empty slot where
+   it belongs. */
+static int *bc_source_hash_slot(BCWriterState *s, const JSSourceBuf *buf)
+{
+    uint32_t h = bc_source_hash(buf, s->source_hash_size);
+
+    while (s->source_hash[h] != 0 &&
+           s->source_tab[s->source_hash[h] - 1].buf != buf)
+        h = (h + 1) & (s->source_hash_size - 1);
+    return &s->source_hash[h];
+}
+
+/* Return the source table index of b->source_buf, widening its entry
+   to cover b's source text. */
+static int bc_add_source(BCWriterState *s, const JSFunctionBytecode *b)
+{
+    BCSourceEntry *e;
+    uint32_t start = b->source_off;
+    uint32_t end = b->source_off + b->source_len;
+    int i, *slot;
+
+    if (2 * (s->source_tab_count + 1) > s->source_hash_size) {
+        int new_size = max_int(16, 2 * s->source_hash_size);
+        int *new_hash = js_mallocz(s->ctx, new_size * sizeof(*new_hash));
+        if (!new_hash)
+            return -1;
+        js_free(s->ctx, s->source_hash);
+        s->source_hash = new_hash;
+        s->source_hash_size = new_size;
+        for (i = 0; i < s->source_tab_count; i++)
+            *bc_source_hash_slot(s, s->source_tab[i].buf) = i + 1;
+    }
+    slot = bc_source_hash_slot(s, b->source_buf);
+    if (*slot != 0) {
+        e = &s->source_tab[*slot - 1];
+        e->start = min_uint32(e->start, start);
+        e->end = max_uint32(e->end, end);
+        return *slot - 1;
+    }
+    if (js_resize_array(s->ctx, (void **)&s->source_tab,
+                        sizeof(s->source_tab[0]), &s->source_tab_size,
+                        s->source_tab_count + 1))
+        return -1;
+    i = s->source_tab_count++;
+    e = &s->source_tab[i];
+    e->buf = b->source_buf;
+    e->start = start;
+    e->end = end;
+    *slot = i + 1;
+    return i;
+}
+
 static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 {
     JSFunctionBytecode *b = JS_VALUE_GET_PTR(obj);
@@ -39983,9 +40264,13 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
         bc_put_leb128(s, b->col_num);
         bc_put_leb128(s, b->pc2line_len);
         dbuf_put(&s->dbuf, b->pc2line_buf, b->pc2line_len);
-        if (s->allow_source && b->source) {
+        if (s->allow_source && b->source_buf && b->source_len) {
+            int idx = bc_add_source(s, b);
+            if (idx < 0)
+                goto fail;
             bc_put_leb128(s, b->source_len);
-            dbuf_put(&s->dbuf, b->source, b->source_len);
+            bc_put_leb128(s, idx);
+            bc_put_leb128(s, b->source_off);
         } else {
             bc_put_leb128(s, 0);
         }
@@ -40379,6 +40664,17 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
             JS_WriteString(s, p);
         }
     }
+
+    /* each function's source is (index, offset) into this table, where
+       offset is relative to the start of the original source buffer */
+    bc_put_leb128(s, s->source_tab_count);
+    for(i = 0; i < s->source_tab_count; i++) {
+        BCSourceEntry *e = &s->source_tab[i];
+        bc_put_leb128(s, e->start);
+        bc_put_leb128(s, e->end - e->start);
+        dbuf_put(&s->dbuf, (const uint8_t *)e->buf->data + e->start,
+                 e->end - e->start);
+    }
     /* XXX: should check for OOM in above phase */
 
     /* move the atoms at the start */
@@ -40427,6 +40723,8 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     js_object_list_end(ctx, &s->object_list);
     js_free(ctx, s->atom_to_idx);
     js_free(ctx, s->idx_to_atom);
+    js_free(ctx, s->source_tab);
+    js_free(ctx, s->source_hash);
     *psize = s->dbuf.size;
     if (psab_tab) {
         psab_tab->tab = s->sab_tab;
@@ -40443,6 +40741,8 @@ uint8_t *JS_WriteObject2(JSContext *ctx, size_t *psize, JSValueConst obj,
     js_object_list_end(ctx, &s->object_list);
     js_free(ctx, s->atom_to_idx);
     js_free(ctx, s->idx_to_atom);
+    js_free(ctx, s->source_tab);
+    js_free(ctx, s->source_hash);
     dbuf_free(&s->dbuf);
     *psize = 0;
     if (psab_tab) {
@@ -40476,6 +40776,13 @@ typedef struct BCReaderState {
     uint8_t **sab_tab;
     int sab_tab_len;
     int sab_tab_size;
+    /* source table; each entry's buffer starts at offset `base` of the
+       written source buffer */
+    struct {
+        JSSourceBuf *buf;
+        uint32_t base;
+    } *source_tab;
+    uint32_t source_tab_count;
     /* used for JS_DUMP_READ_OBJECT */
     const uint8_t *ptr_last;
     int level;
@@ -41043,15 +41350,27 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     if (bc_get_leb128_int(s, &b->source_len))
         goto fail;
     if (b->source_len) {
-        bc_read_trace(s, "source: %d bytes\n", b->source_len);
-        if (s->ptr_last)
-            s->ptr_last += b->source_len;  // omit source code hex dump
-        /* b->source is a UTF-8 encoded null terminated C string */
-        b->source = js_mallocz(ctx, b->source_len + 1);
-        if (!b->source)
+        uint32_t idx, off;
+        JSSourceBuf *sb;
+
+        if (bc_get_leb128(s, &idx) || bc_get_leb128(s, &off))
             goto fail;
-        if (bc_get_buf(s, b->source, b->source_len))
+        bc_read_trace(s, "source: %d bytes at %u in source %u\n",
+                      b->source_len, off, idx);
+        if (idx >= s->source_tab_count) {
+            JS_ThrowSyntaxError(ctx, "invalid source index (%u >= %u)",
+                                idx, s->source_tab_count);
             goto fail;
+        }
+        sb = s->source_tab[idx].buf;
+        off -= s->source_tab[idx].base;
+        if (b->source_len < 0 || off > sb->len ||
+            (uint32_t)b->source_len > sb->len - off) {
+            JS_ThrowSyntaxError(ctx, "invalid source range");
+            goto fail;
+        }
+        b->source_buf = js_dup_source_buf(sb);
+        b->source_off = off;
     }
     bc_read_trace(s, "}\n");
 
@@ -41705,6 +42024,41 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
         s->idx_to_atom[i] = atom;
     }
     bc_read_trace(s, "}\n");
+
+    if (bc_get_leb128(s, &s->source_tab_count))
+        return -1;
+    /* every entry takes at least two bytes */
+    if (s->source_tab_count > (s->buf_end - s->ptr) / 2) {
+        JS_ThrowSyntaxError(s->ctx, "invalid source count: %u",
+                            s->source_tab_count);
+        s->source_tab_count = 0;
+        return -1;
+    }
+    bc_read_trace(s, "%u sources {\n", s->source_tab_count);
+    if (s->source_tab_count != 0) {
+        s->source_tab = js_mallocz(s->ctx, s->source_tab_count *
+                                   sizeof(s->source_tab[0]));
+        if (!s->source_tab) {
+            s->source_tab_count = 0;
+            return s->error_state = -1;
+        }
+    }
+    for(i = 0; i < s->source_tab_count; i++) {
+        uint32_t base, len;
+        if (bc_get_leb128(s, &base) || bc_get_leb128(s, &len))
+            return -1;
+        if (len > s->buf_end - s->ptr)
+            return bc_read_error_end(s);
+        bc_read_trace(s, "source: %u bytes at %u\n", len, base);
+        s->source_tab[i].base = base;
+        s->source_tab[i].buf = js_new_source_buf(s->ctx, s->ptr, len);
+        if (!s->source_tab[i].buf)
+            return s->error_state = -1;
+        s->ptr += len;
+        if (s->ptr_last)
+            s->ptr_last = s->ptr;  // omit source code hex dump
+    }
+    bc_read_trace(s, "}\n");
     return 0;
 }
 
@@ -41716,6 +42070,12 @@ static void bc_reader_free(BCReaderState *s)
             JS_FreeAtom(s->ctx, s->idx_to_atom[i]);
         }
         js_free(s->ctx, s->idx_to_atom);
+    }
+    if (s->source_tab) {
+        for(i = 0; i < s->source_tab_count; i++) {
+            js_free_source_buf(s->ctx->rt, s->source_tab[i].buf);
+        }
+        js_free(s->ctx, s->source_tab);
     }
     js_free(s->ctx, s->objects);
 }
@@ -43798,9 +44158,9 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_OBJ(this_val);
     if (js_class_has_bytecode(p->class_id)) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
-        /* `b->source` must be pure ASCII or UTF-8 encoded */
-        if (b->source)
-            return JS_NewStringLen(ctx, b->source, b->source_len);
+        /* the source text must be pure ASCII or UTF-8 encoded */
+        if (b->source_buf)
+            return JS_NewStringLen(ctx, js_function_source(b), b->source_len);
     }
     {
         JSValue name;
