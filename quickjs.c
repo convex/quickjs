@@ -26600,8 +26600,7 @@ static __exception int js_parse_class(JSParseState *s, bool is_class_expr,
 
             /* class field */
 
-            /* The method name check above rejects a static field named
-               "prototype"; an instance field may use that name. */
+            /* Static "prototype" fields are rejected by the method name check above. */
             if (name == JS_ATOM_constructor) {
                 js_parse_error(s, "invalid field name");
                 goto fail;
