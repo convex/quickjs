@@ -1,19 +1,13 @@
 import { assert } from "./assert.js";
 
-/* Stack traces place a call where V8 does, so that stacks match between the
-   engines: at the name the callee ends in (an identifier, a contextual or
-   strict mode reserved word, or 'super'), else at the call's '('; at 'new'
-   for a constructor call; at the template of a tagged template; and a
-   suspended async function at its 'await'. The expected positions are what
-   node 22 reports for the same source, independent of how the arguments
-   are laid out. */
+/* Expected stack positions come from Node.js 22 running the same source. */
 
 const PRELUDE = 'function thrower() { throw new Error("x"); } ' +
       'const o = { p: { q: thrower } }; ' +
       'async function inner() { await null; throw new Error("y"); } ' +
       'const ao = { p: { inner } };\n';
 
-// [description, body of f (starting on line 3), expected line:col, frame]
+// [description, body of f (line 3), expected line:column, frame name]
 const syncCases = [
     ["identifier", "thrower();", "3:1"],
     ["multi-line arguments", "thrower(\n  1,\n  2\n);", "3:1"],
@@ -49,17 +43,17 @@ const asyncCases = [
     ["await of an optional call", "await ao.p.inner?.(\n  1);", "3:1"],
 ];
 
-function position(stack, name) {
-    const re = new RegExp(`^\\s*at (async |new )?(\\S+\\.)?${name} .*:(\\d+):(\\d+)\\)?$`);
+function framePosition(stack, name) {
+    const pattern = new RegExp(`^\\s*at (async |new )?(\\S+\\.)?${name} .*:(\\d+):(\\d+)\\)?$`);
     for (const line of stack.split("\n")) {
-        const m = re.exec(line);
-        if (m)
-            return `${m[3]}:${m[4]}`;
+        const match = pattern.exec(line);
+        if (match)
+            return `${match[3]}:${match[4]}`;
     }
     return stack;
 }
 
-for (const [desc, body, expected, frame = "f"] of syncCases) {
+for (const [description, body, expected, frame = "f"] of syncCases) {
     const f = (0, eval)(PRELUDE + "(function f() {\n" + body + "\n})");
     let stack;
     try {
@@ -67,10 +61,10 @@ for (const [desc, body, expected, frame = "f"] of syncCases) {
     } catch (e) {
         stack = e.stack;
     }
-    assert(position(stack, frame), expected, desc);
+    assert(framePosition(stack, frame), expected, description);
 }
 
-for (const [desc, body, expected] of asyncCases) {
+for (const [description, body, expected] of asyncCases) {
     const f = (0, eval)(PRELUDE + "(async function f() {\n" + body + "\n})");
     let stack;
     try {
@@ -78,5 +72,5 @@ for (const [desc, body, expected] of asyncCases) {
     } catch (e) {
         stack = e.stack;
     }
-    assert(position(stack, "f"), expected, desc);
+    assert(framePosition(stack, "f"), expected, description);
 }

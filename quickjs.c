@@ -24608,8 +24608,7 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
     dbuf_put_u32(bc, col_num);
 }
 
-/* 1-based column of the current token; s->token.col_num is only exact for
-   some token kinds */
+/* Derive the 1-based column because some tokens leave col_num stale. */
 static int token_col_num(JSParseState *s)
 {
     return (int)(s->token.ptr - s->token.line_start) + 1;
@@ -25532,10 +25531,8 @@ static bool token_is_ident(int tok)
              tok <= TOK_LAST_KEYWORD));
 }
 
-/* V8 places a call whose callee ends in one of these tokens (its
-   Token::IsCallable() range: identifiers, contextual and strict mode
-   reserved words, and 'super') at that token, and any other call at its
-   '(' (Parser::ParseLeftHandSideContinuation). */
+/* V8 uses the final callee token for call positions when Token::IsCallable()
+   accepts it, otherwise '(' (Parser::ParseLeftHandSideContinuation). */
 static bool token_is_call_name(int tok)
 {
     return (tok == TOK_IDENT || tok == TOK_SUPER || tok == TOK_USING ||
@@ -27895,10 +27892,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     FuncCallType call_type;
     int optional_chaining_label;
     int import_line_num, import_col_num;
-    /* Source position stack traces report for the next call: the name
-       the callee ends in (see token_is_call_name()), the 'new' or 'super'
-       keyword of a constructor call, or the tagged template. -1 means the
-       call's '('. */
+    /* -1 selects the call's '(' as its source position. */
     int call_line_num = -1, call_col_num = 0;
     bool accept_lparen = (parse_flags & PF_POSTFIX_CALL) != 0;
 
@@ -28410,7 +28404,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 /* drop the index */
                 emit_op(s, OP_drop);
 
-                /* the arguments emitted their own positions */
+                /* Arguments may have emitted different source positions. */
                 emit_source_loc_at(s, call_line_num, call_col_num);
                 /* apply function call */
                 switch(opcode) {
@@ -28690,7 +28684,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
 /* allowed parse_flags: PF_POW_ALLOWED, PF_POW_FORBIDDEN */
 static __exception int js_parse_unary(JSParseState *s, int parse_flags)
 {
-    int op, await_line_num, await_col_num;
+    int op;
 
     switch(s->token.val) {
     case '+':
@@ -28765,23 +28759,26 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
         parse_flags = 0;
         break;
     case TOK_AWAIT:
-        if (!(s->cur_func->func_kind & JS_FUNC_ASYNC))
-            return js_parse_error(s, "unexpected 'await' keyword");
-        if (!s->cur_func->in_function_body)
-            return js_parse_error(s, "await in default expression");
-        await_line_num = s->token.line_num;
-        await_col_num = token_col_num(s);
-        if (next_token(s))
-            return -1;
-        if (js_parse_unary(s, PF_POW_FORBIDDEN))
-            return -1;
-        /* async stack traces place a suspended function at its 'await',
-           as V8 does */
-        emit_source_loc_at(s, await_line_num, await_col_num);
-        emit_op(s, OP_await);
-        s->cur_func->has_await = true;
-        parse_flags = 0;
-        break;
+        {
+            int await_line_num, await_col_num;
+
+            if (!(s->cur_func->func_kind & JS_FUNC_ASYNC))
+                return js_parse_error(s, "unexpected 'await' keyword");
+            if (!s->cur_func->in_function_body)
+                return js_parse_error(s, "await in default expression");
+            await_line_num = s->token.line_num;
+            await_col_num = token_col_num(s);
+            if (next_token(s))
+                return -1;
+            if (js_parse_unary(s, PF_POW_FORBIDDEN))
+                return -1;
+            /* V8 reports suspended async functions at the 'await' keyword. */
+            emit_source_loc_at(s, await_line_num, await_col_num);
+            emit_op(s, OP_await);
+            s->cur_func->has_await = true;
+            parse_flags = 0;
+            break;
+        }
     default:
         if (js_parse_postfix_expr(s, PF_POSTFIX_CALL))
             return -1;
