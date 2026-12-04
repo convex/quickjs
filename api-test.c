@@ -467,6 +467,275 @@ static void module_serde(void)
     JS_FreeRuntime(rt);
 }
 
+// Modules served by name: from bytecode when it is set, else from source.
+// A table ends at the first entry without a name.
+struct module_source {
+    const char *name;
+    const char *source;
+    const uint8_t *bytecode;
+    size_t bytecode_len;
+};
+
+static JSModuleDef *table_loader(JSContext *ctx, const char *name, void *opaque)
+{
+    const struct module_source *mod;
+    JSValue val;
+
+    for (mod = opaque; mod->name; mod++) {
+        if (strcmp(mod->name, name))
+            continue;
+        if (mod->bytecode)
+            val = JS_ReadObject(ctx, mod->bytecode, mod->bytecode_len,
+                                JS_READ_OBJ_BYTECODE);
+        else
+            val = JS_Eval(ctx, mod->source, strlen(mod->source), name,
+                          JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsException(val))
+            return NULL;
+        JSModuleDef *m = JS_VALUE_GET_PTR(val);
+        JS_FreeValue(ctx, val);
+        return m;
+    }
+    JS_ThrowReferenceError(ctx, "could not load module '%s'", name);
+    return NULL;
+}
+
+static const char cycle_b_source[] =
+    "import { a } from './a.js'; export const b = 2;";
+
+// Compiles a module in a runtime of its own, with the modules it imports
+// served from source. Free the bytecode with free().
+static uint8_t *compile_module(const char *name, const char *source,
+                               size_t *plen)
+{
+    static const struct module_source imports[] = {
+        {"b.js", cycle_b_source},
+        {"c.js", "export const c = 3;"},
+        {"missing.js", "export const m = 4;"},
+        {"a.js", "import './missing.js'; export const a = 1;"},
+        {NULL},
+    };
+    JSRuntime *rt = new_runtime();
+    JS_SetModuleLoaderFunc(rt, NULL, table_loader, (void *)imports);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue mod = JS_Eval(ctx, source, strlen(source), name,
+                          JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(JS_IsModule(mod));
+    uint8_t *js_buf = JS_WriteObject(ctx, plen, mod, JS_WRITE_OBJ_BYTECODE);
+    assert(js_buf);
+    uint8_t *buf = malloc(*plen);
+    assert(buf);
+    memcpy(buf, js_buf, *plen);
+    js_free(ctx, js_buf);
+    JS_FreeValue(ctx, mod);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return buf;
+}
+
+static void assert_exception_mentions(JSContext *ctx, const char *text)
+{
+    JSValue exc = JS_GetException(ctx);
+    const char *s = JS_ToCString(ctx, exc);
+    assert(s);
+    assert(strstr(s, text));
+    JS_FreeCString(ctx, s);
+    JS_FreeValue(ctx, exc);
+}
+
+// Evaluates a module that imports b.js, which must load and link.
+static void assert_imports_b(JSContext *ctx)
+{
+    static const char code[] =
+        "import { b } from './b.js'; globalThis.b = b;";
+    JSRuntime *rt = JS_GetRuntime(ctx);
+    JSContext *ctx1;
+    JSValue ret = JS_Eval(ctx, code, strlen(code), "main.js",
+                          JS_EVAL_TYPE_MODULE);
+    assert(JS_IsPromise(ret));
+    while (JS_ExecutePendingJob(rt, &ctx1) > 0)
+        ;
+    assert(JS_PROMISE_FULFILLED == JS_PromiseState(ctx, ret));
+    JS_FreeValue(ctx, ret);
+    JSValue b = eval(ctx, "b");
+    assert(JS_IsNumber(b));
+    assert(2 == JS_VALUE_GET_INT(b));
+    JS_FreeValue(ctx, b);
+}
+
+// a.js is read from bytecode and imports b.js and c.js, loaded from source.
+// b.js imports a.js back, so compiling it resolves a.js while JS_ReadObject()
+// is still reading it: all of its requests must be known by then.
+static void module_bytecode_import_cycle(void)
+{
+    size_t len;
+    uint8_t *buf = compile_module("a.js",
+        "import './b.js'; import './c.js'; export const a = 1;", &len);
+    static const struct module_source mods[] = {
+        {"b.js", cycle_b_source},
+        {"c.js", "export const c = 3;"},
+        {NULL},
+    };
+    JSRuntime *rt = new_runtime();
+    JS_SetModuleLoaderFunc(rt, NULL, table_loader, (void *)mods);
+    JSContext *ctx = JS_NewContext(rt);
+    JSContext *ctx1;
+    JSValue mod = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    free(buf);
+    assert(JS_IsModule(mod));
+    assert(0 == JS_ResolveModule(ctx, mod));
+    JSModuleDef *m = JS_VALUE_GET_PTR(mod);
+    JSValue ret = JS_EvalFunction(ctx, mod);
+    assert(JS_IsPromise(ret));
+    while (JS_ExecutePendingJob(rt, &ctx1) > 0)
+        ;
+    assert(JS_PROMISE_FULFILLED == JS_PromiseState(ctx, ret));
+    JS_FreeValue(ctx, ret);
+    JSValue ns = JS_GetModuleNamespace(ctx, m);
+    JSValue a = JS_GetPropertyStr(ctx, ns, "a");
+    assert(JS_IsNumber(a));
+    assert(1 == JS_VALUE_GET_INT(a));
+    JS_FreeValue(ctx, a);
+    JS_FreeValue(ctx, ns);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
+// As above, with the second request of a.js missing, and b.js loaded from
+// source and then from bytecode. Reading a.js fails on the missing module;
+// once the loader serves everything, b.js loads.
+static void module_bytecode_import_cycle_missing(void)
+{
+    size_t a_len, b_len;
+    uint8_t *a_buf = compile_module("a.js",
+        "import './b.js'; import './missing.js'; export const a = 1;", &a_len);
+    uint8_t *b_buf = compile_module("b.js", cycle_b_source, &b_len);
+    for (int b_from_bytecode = 0; b_from_bytecode < 2; b_from_bytecode++) {
+        struct module_source mods[4] = {{"b.js", cycle_b_source}};
+        if (b_from_bytecode) {
+            mods[0].bytecode = b_buf;
+            mods[0].bytecode_len = b_len;
+        }
+        JSRuntime *rt = new_runtime();
+        JS_SetModuleLoaderFunc(rt, NULL, table_loader, mods);
+        JSContext *ctx = JS_NewContext(rt);
+        JSValue mod = JS_ReadObject(ctx, a_buf, a_len, JS_READ_OBJ_BYTECODE);
+        assert(JS_IsException(mod));
+        assert_exception_mentions(ctx, "could not load module 'missing.js'");
+        mods[1] = (struct module_source){"a.js", NULL, a_buf, a_len};
+        mods[2] = (struct module_source){"missing.js", "export const m = 4;"};
+        assert_imports_b(ctx);
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    free(a_buf);
+    free(b_buf);
+}
+
+// Serves a module like table_loader() and leaves almost no stack, so that
+// the next module requested fails to load.
+static JSModuleDef *stack_exhausting_loader(JSContext *ctx, const char *name,
+                                            void *opaque)
+{
+    JSModuleDef *m = table_loader(ctx, name, opaque);
+    JS_SetMaxStackSize(JS_GetRuntime(ctx), 1);
+    return m;
+}
+
+// a.js imports b.js, loaded from source, which imports a.js back, and then
+// c.js. Compiling b.js resolves it, and b.js records a pointer to a.js.
+// Loading c.js then fails, and so does reading a.js: b.js must not keep that
+// pointer.
+static void module_bytecode_read_failure(void)
+{
+    size_t len;
+    uint8_t *buf = compile_module("a.js",
+        "import './b.js'; import './c.js'; export const a = 1;", &len);
+    struct module_source mods[4] = {
+        {"b.js", cycle_b_source},
+        {"c.js", "export const c = 3;"},
+    };
+    JSRuntime *rt = new_runtime();
+    JS_SetModuleLoaderFunc(rt, NULL, stack_exhausting_loader, mods);
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue mod = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    JS_SetMaxStackSize(rt, JS_DEFAULT_STACK_SIZE);
+    JS_SetModuleLoaderFunc(rt, NULL, table_loader, mods);
+    assert(JS_IsException(mod));
+    assert_exception_mentions(ctx, "stack");
+    mods[2] = (struct module_source){"a.js", NULL, buf, len};
+    assert_imports_b(ctx);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(buf);
+}
+
+// The modules a loader serves, and the names it was asked for, in order.
+struct logged_modules {
+    const struct module_source *mods;
+    char log[256];
+};
+
+static JSModuleDef *logging_loader(JSContext *ctx, const char *name,
+                                   void *opaque)
+{
+    struct logged_modules *t = opaque;
+    size_t len = strlen(t->log);
+    snprintf(t->log + len, sizeof(t->log) - len, "%s%s", len ? " " : "", name);
+    return table_loader(ctx, name, (void *)t->mods);
+}
+
+// a.js imports b.js and then c.js, and b.js imports a.js back and then d.js.
+// Compiling a.js requests b.js, d.js and c.js, depth first, and so must
+// reading it with b.js from source: compiling b.js must not resolve a.js,
+// whose resolution requested it. With c.js and d.js missing, both fail on
+// d.js.
+static void module_bytecode_request_order(void)
+{
+    static const char a_source[] =
+        "import './b.js'; import './c.js'; export const a = 1;";
+    static const char b_source[] =
+        "import './a.js'; import './d.js'; export const b = 2;";
+    static const char main_source[] = "import './a.js';";
+    size_t len;
+    uint8_t *buf = compile_module("a.js", a_source, &len);
+    for (int missing = 0; missing < 2; missing++) {
+        for (int a_from_bytecode = 0; a_from_bytecode < 2; a_from_bytecode++) {
+            struct module_source mods[5] = {
+                {"a.js", a_source},
+                {"b.js", b_source},
+            };
+            if (a_from_bytecode) {
+                mods[0].bytecode = buf;
+                mods[0].bytecode_len = len;
+            }
+            if (!missing) {
+                mods[2] = (struct module_source){"c.js", "export const c = 3;"};
+                mods[3] = (struct module_source){"d.js", "export const d = 4;"};
+            }
+            struct logged_modules t = {mods};
+            JSRuntime *rt = new_runtime();
+            JS_SetModuleLoaderFunc(rt, NULL, logging_loader, &t);
+            JSContext *ctx = JS_NewContext(rt);
+            JSValue mod = JS_Eval(ctx, main_source, strlen(main_source),
+                                  "main.js",
+                                  JS_EVAL_TYPE_MODULE|JS_EVAL_FLAG_COMPILE_ONLY);
+            if (missing) {
+                assert(JS_IsException(mod));
+                assert_exception_mentions(ctx, "could not load module 'd.js'");
+                assert(!strcmp(t.log, "a.js b.js d.js"));
+            } else {
+                assert(JS_IsModule(mod));
+                JS_FreeValue(ctx, mod);
+                assert(!strcmp(t.log, "a.js b.js d.js c.js"));
+            }
+            JS_FreeContext(ctx);
+            JS_FreeRuntime(rt);
+        }
+    }
+    free(buf);
+}
+
 struct rejection_counts {
     int reject_count;
     int handle_count;
@@ -2845,6 +3114,10 @@ int main(void)
     raw_context_global_var();
     is_array();
     module_serde();
+    module_bytecode_import_cycle();
+    module_bytecode_import_cycle_missing();
+    module_bytecode_read_failure();
+    module_bytecode_request_order();
     module_pending_await();
     module_value_ownership();
     module_unhandled_rejection();

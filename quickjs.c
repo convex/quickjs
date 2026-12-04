@@ -40451,22 +40451,8 @@ static JSValue JS_ReadModule(BCReaderState *s)
             goto fail;
         for(i = 0; i < m->req_module_entries_count; i++) {
             JSReqModuleEntry *rme = &m->req_module_entries[i];
-            JSModuleDef **pm = &rme->module;
             rme->attributes = JS_UNDEFINED;
             if (bc_get_atom(s, &rme->module_name))
-                goto fail;
-            // Resolves a module either from the cache or by requesting
-            // it from the module loader. From cache is not ideal because
-            // the module may not be the one it was a time of serialization
-            // but directly petitioning the module loader is not correct
-            // either because then the same module can get loaded twice.
-            // JS_WriteModule() does not serialize modules transitively
-            // because that doesn't work for C modules and is also prone
-            // to loading the same JS module twice.
-            *pm = js_host_resolve_imported_module_atom(s->ctx, m->module_name,
-                                                       rme->module_name,
-                                                       rme->attributes);
-            if (!*pm)
                 goto fail;
         }
     }
@@ -40536,9 +40522,28 @@ static JSValue JS_ReadModule(BCReaderState *s)
     m->func_obj = JS_ReadObjectRec(s);
     if (JS_IsException(m->func_obj))
         goto fail;
+    // Resolve the requested modules once the module is read, as
+    // __JS_EvalInternal() does once a module is compiled: either from the
+    // cache or by requesting them from the module loader. From cache is not
+    // ideal because the module may not be the one it was a time of
+    // serialization but directly petitioning the module loader is not
+    // correct either because then the same module can get loaded twice.
+    // JS_WriteModule() does not serialize modules transitively because that
+    // doesn't work for C modules and is also prone to loading the same JS
+    // module twice.
+    //
+    // Resolving marks the module as resolved before it requests anything, so
+    // a module loaded from source that imports this one back does not resolve
+    // it again, and the modules are requested in the same order as when the
+    // module is compiled.
+    if (js_resolve_module(ctx, m) < 0)
+        goto fail;
     return obj;
  fail:
     if (m) {
+        // modules that were resolved while this one was being resolved
+        // (import cycles) may point to it
+        js_unresolve_modules(ctx, m);
         js_free_module_def(ctx, m);
         JS_FreeValue(ctx, obj);
     }
