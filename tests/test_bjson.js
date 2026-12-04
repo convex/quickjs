@@ -276,11 +276,11 @@ function bjson_test_template_object()
 function bjson_test_fuzz()
 {
     var corpus = [
-        ["IP////8QAAAAAARg"],
-        ["IP/////m5uaCLQ=="],
-        ["IP////8AEQATBgYGBgYGBgYGBgb/////EAARAC8R/78vEf+/"],
-        ["IP////8ACH8ACv////9//////////////////////////////9//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAA+fn5+fn5+fn5+fn5AAAAAAAGAKs="],
-        ["IP////8ADgAAABQA", bjson.READ_OBJ_REFERENCE],
+        ["If////8QAAAAAARg"],
+        ["If/////m5uaCLQ=="],
+        ["If////8AEQATBgYGBgYGBgYGBgb/////EAARAC8R/78vEf+/"],
+        ["If////8ACH8ACv////9//////////////////////////////9//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABgAAAAAAAAAAAAAA+fn5+fn5+fn5+fn5AAAAAAAGAKs="],
+        ["If////8ADgAAABQA", bjson.READ_OBJ_REFERENCE],
     ];
     for (var [input, flags] of corpus) {
         var buf = Uint8Array.fromBase64(input);
