@@ -1468,8 +1468,8 @@ static void large_allocation_accounting(void)
     JS_FreeRuntime(rt);
 }
 
-// Nested functions share one copy of their script's source text, so
-// JS_ComputeMemoryUsage() must count it once rather than once per level.
+// The padding dominates bytecode size, so counting shared source twice
+// exceeds the upper bound below.
 static void function_source_accounting(void)
 {
     enum { depth = 32, padding = 64 * 1024 };

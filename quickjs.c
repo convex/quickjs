@@ -347,8 +347,7 @@ typedef struct JSClass {
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
-    /* bumped by each JS_ComputeMemoryUsage() so it counts each
-       JSSourceBuf once however many functions share it */
+    /* Identifies each JS_ComputeMemoryUsage() call for shared-buffer accounting. */
     uint32_t mem_usage_gen;
     JSArenaState arena_state;
     const char *rt_info;
@@ -887,11 +886,7 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
-/* Source text shared by the functions compiled from one run of a
-   script's text (see js_new_source_segments()), or read from one entry
-   of a serialized source table. Each function holds a reference and its
-   own range of `data`, so nested functions do not each copy the text of
-   the functions they enclose. */
+/* Refcounted UTF-8 source text. Each function retains its own range. */
 typedef struct JSSourceBuf {
     int ref_count;
     /* JSRuntime.mem_usage_gen of the last JS_ComputeMemoryUsage() that
@@ -902,7 +897,7 @@ typedef struct JSSourceBuf {
 } JSSourceBuf;
 
 static JSSourceBuf *js_new_source_buf(JSContext *ctx, const void *data,
-                                      uint32_t len)
+                                     uint32_t len)
 {
     JSSourceBuf *sb;
 
@@ -968,8 +963,7 @@ typedef struct JSFunctionBytecode {
     int col_num;
     int pc2line_len;
     uint8_t *pc2line_buf;
-    /* the function's source text is source_buf->data[source_off ..
-       source_off + source_len); source_buf is NULL without source */
+    /* source_off is a byte offset into source_buf->data. */
     JSSourceBuf *source_buf;
     uint32_t source_off;
     int source_len;
@@ -22965,8 +22959,7 @@ typedef struct JSFunctionDef {
     int col_num;
     DynBuf pc2line;
 
-    /* the function's source text is the parser input range
-       [source_off, source_off + source_len) when has_source is set */
+    /* source_off is a byte offset into the parser input. */
     bool has_source;
     uint32_t source_off;
     int source_len;
@@ -22976,8 +22969,7 @@ typedef struct JSFunctionDef {
     JSModuleDef *module; /* != NULL when parsing a module */
 } JSFunctionDef;
 
-/* A copy of the parser input from offset `start`, covering one run of
-   function source text */
+/* start is a byte offset into the parser input. */
 typedef struct JSSourceSegment {
     uint32_t start;
     JSSourceBuf *buf;
@@ -22989,10 +22981,9 @@ typedef struct JSSourceSegments {
     int count;
 } JSSourceSegments;
 
-/* The segment holding the function source that starts at parser input
-   offset `off` */
+/* off must belong to a segment. */
 static const JSSourceSegment *js_find_source_segment(const JSSourceSegments *segs,
-                                                     uint32_t off)
+                                                    uint32_t off)
 {
     int lo = 0, hi = segs->count - 1, mid;
 
@@ -23074,7 +23065,6 @@ typedef struct JSParseState {
     int skip_size;
     int skip_idx;
     int skip_mode;
-    /* every range passed to js_parse_set_func_source() */
     JSSourceRange *func_sources;
     int func_source_count;
     int func_source_size;
@@ -26415,10 +26405,9 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
                                           int line_num,
                                           int col_num);
 
-/* Record [start, end) of the parser input as the source text of `fd`.
-   js_new_source_segments() copies the text once after parsing. */
+/* Source text is copied by js_new_source_segments() after parsing. */
 static int js_parse_set_func_source(JSParseState *s, JSFunctionDef *fd,
-                                    const uint8_t *start, const uint8_t *end)
+                                   const uint8_t *start, const uint8_t *end)
 {
     JSSourceRange *r;
 
@@ -34205,7 +34194,6 @@ static void js_free_function_def(JSContext *ctx, JSFunctionDef *fd)
     JS_FreeAtom(ctx, fd->filename);
     dbuf_free(&fd->pc2line);
 
-
     if (fd->parent) {
         /* remove in parent list */
         list_del(&fd->link);
@@ -39396,15 +39384,12 @@ static void js_free_source_segments(JSRuntime *rt, JSSourceSegments *segs)
     segs->count = 0;
 }
 
-/* Function sources nest or are disjoint. Copy each run of them from the
-   parser input once, so nested functions share text while the text
-   between top-level functions (e.g. a large data literal) is not kept.
-   Runs closer than this many bytes share one segment, which costs less
-   than a separate allocation. */
+/* Merge overlapping source ranges and gaps of at most 256 bytes to reduce
+   allocations. Larger gaps (e.g. data literals) are excluded from the copy. */
 #define JS_SOURCE_SEGMENT_GAP 256
 
 static int js_new_source_segments(JSContext *ctx, JSParseState *s,
-                                  JSSourceSegments *segs)
+                                 JSSourceSegments *segs)
 {
     JSSourceRange *ranges = s->func_sources;
     uint32_t start, end;
@@ -39830,8 +39815,7 @@ typedef enum BCTagEnum {
 
 #define BC_VERSION 33
 
-/* A source buffer referenced by written functions. Only the span
-   [start, end) that those functions cover is written. */
+/* Serialize only [start, end), the span referenced by written functions. */
 typedef struct BCSourceEntry {
     JSSourceBuf *buf;
     uint32_t start;
@@ -40128,8 +40112,7 @@ static uint32_t bc_source_hash(const JSSourceBuf *buf, int hash_size)
     return (h >> 32) & (hash_size - 1);
 }
 
-/* Return the slot of `buf` in s->source_hash, or of the empty slot where
-   it belongs. */
+/* Returns an empty slot when buf is absent. */
 static int *bc_source_hash_slot(BCWriterState *s, const JSSourceBuf *buf)
 {
     uint32_t h = bc_source_hash(buf, s->source_hash_size);
@@ -40140,8 +40123,7 @@ static int *bc_source_hash_slot(BCWriterState *s, const JSSourceBuf *buf)
     return &s->source_hash[h];
 }
 
-/* Return the source table index of b->source_buf, widening its entry
-   to cover b's source text. */
+/* Include b's source range and return its source table index. */
 static int bc_add_source(BCWriterState *s, const JSFunctionBytecode *b)
 {
     BCSourceEntry *e;
@@ -40776,8 +40758,7 @@ typedef struct BCReaderState {
     uint8_t **sab_tab;
     int sab_tab_len;
     int sab_tab_size;
-    /* source table; each entry's buffer starts at offset `base` of the
-       written source buffer */
+    /* base is the byte offset in the original source buffer. */
     struct {
         JSSourceBuf *buf;
         uint32_t base;
@@ -42072,9 +42053,8 @@ static void bc_reader_free(BCReaderState *s)
         js_free(s->ctx, s->idx_to_atom);
     }
     if (s->source_tab) {
-        for(i = 0; i < s->source_tab_count; i++) {
+        for(i = 0; i < s->source_tab_count; i++)
             js_free_source_buf(s->ctx->rt, s->source_tab[i].buf);
-        }
         js_free(s->ctx, s->source_tab);
     }
     js_free(s->ctx, s->objects);
@@ -44158,7 +44138,6 @@ static JSValue js_function_toString(JSContext *ctx, JSValueConst this_val,
     p = JS_VALUE_GET_OBJ(this_val);
     if (js_class_has_bytecode(p->class_id)) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
-        /* the source text must be pure ASCII or UTF-8 encoded */
         if (b->source_buf)
             return JS_NewStringLen(ctx, js_function_source(b), b->source_len);
     }
