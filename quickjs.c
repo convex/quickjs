@@ -24608,6 +24608,13 @@ static void emit_source_loc_at(JSParseState *s, int line_num, int col_num)
     dbuf_put_u32(bc, col_num);
 }
 
+/* 1-based column of the current token; s->token.col_num is only exact for
+   some token kinds */
+static int token_col_num(JSParseState *s)
+{
+    return (int)(s->token.ptr - s->token.line_start) + 1;
+}
+
 static void emit_source_loc(JSParseState *s)
 {
     emit_source_loc_at(s, s->token.line_num, s->token.col_num);
@@ -25523,6 +25530,16 @@ static bool token_is_ident(int tok)
     return (tok == TOK_IDENT ||
             (tok >= TOK_FIRST_KEYWORD &&
              tok <= TOK_LAST_KEYWORD));
+}
+
+/* V8 places a call whose callee ends in one of these tokens (its
+   Token::IsCallable() range: identifiers, contextual and strict mode
+   reserved words, and 'super') at that token, and any other call at its
+   '(' (Parser::ParseLeftHandSideContinuation). */
+static bool token_is_call_name(int tok)
+{
+    return (tok == TOK_IDENT || tok == TOK_SUPER || tok == TOK_USING ||
+            (tok >= TOK_IMPLEMENTS && tok <= TOK_LAST_KEYWORD));
 }
 
 /* if the property is an expression, name = JS_ATOM_NULL */
@@ -27878,6 +27895,11 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
     FuncCallType call_type;
     int optional_chaining_label;
     int import_line_num, import_col_num;
+    /* Source position stack traces report for the next call: the name
+       the callee ends in (see token_is_call_name()), the 'new' or 'super'
+       keyword of a constructor call, or the tagged template. -1 means the
+       call's '('. */
+    int call_line_num = -1, call_col_num = 0;
     bool accept_lparen = (parse_flags & PF_POSTFIX_CALL) != 0;
 
     call_type = FUNC_CALL_NORMAL;
@@ -28041,6 +28063,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                     return -1;
                 }
             do_get_var:
+                call_line_num = identifier_line_num;
+                call_col_num = identifier_col_num;
                 emit_source_loc_at(s, identifier_line_num, identifier_col_num);
                 emit_op(s, OP_scope_get_var);
                 emit_u32(s, name);
@@ -28067,6 +28091,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         }
         break;
     case TOK_NEW:
+        call_line_num = s->token.line_num;
+        call_col_num = token_col_num(s);
         if (next_token(s))
             return -1;
         if (s->token.val == '.') {
@@ -28088,6 +28114,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             accept_lparen = true;
             if (s->token.val != '(') {
                 /* new operator on an object */
+                emit_source_loc_at(s, call_line_num, call_col_num);
                 emit_op(s, OP_dup);
                 emit_op(s, OP_call_constructor);
                 emit_u16(s, 0);
@@ -28097,6 +28124,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
         }
         break;
     case TOK_SUPER:
+        call_line_num = s->token.line_num;
+        call_col_num = token_col_num(s);
         if (next_token(s))
             return -1;
         if (s->token.val == '(') {
@@ -28183,6 +28212,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return -1;
             has_optional_chain = true;
             if (s->token.val == '(' && accept_lparen) {
+                call_line_num = -1;
                 goto parse_func_call;
             } else if (s->token.val == '[') {
                 goto parse_array_access;
@@ -28195,18 +28225,23 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 return js_parse_error(s, "template literal cannot appear in an optional chain");
             }
             call_type = FUNC_CALL_TEMPLATE;
+            call_line_num = s->token.line_num;
+            call_col_num = token_col_num(s);
             goto parse_func_call2;
         } else if (s->token.val == '(' && accept_lparen) {
             int opcode, arg_count, drop_count;
 
             /* function call */
         parse_func_call:
+            if (call_line_num < 0) {
+                call_line_num = s->token.line_num;
+                call_col_num = token_col_num(s);
+            }
             if (next_token(s))
                 return -1;
 
             if (call_type == FUNC_CALL_NORMAL) {
             parse_func_call2:
-                emit_source_loc(s);
                 switch(opcode = get_prev_opcode(fd)) {
                 case OP_get_field:
                     /* keep the object on the stack */
@@ -28375,6 +28410,8 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 /* drop the index */
                 emit_op(s, OP_drop);
 
+                /* the arguments emitted their own positions */
+                emit_source_loc_at(s, call_line_num, call_col_num);
                 /* apply function call */
                 switch(opcode) {
                 case OP_get_field:
@@ -28420,6 +28457,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 if (next_token(s))
                     return -1;
             emit_func_call:
+                emit_source_loc_at(s, call_line_num, call_col_num);
                 switch(opcode) {
                 case OP_get_field:
                 case OP_scope_get_private_field:
@@ -28457,10 +28495,17 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
                 }
             }
             call_type = FUNC_CALL_NORMAL;
+            call_line_num = -1;
         } else if (s->token.val == '.') {
             if (next_token(s))
                 return -1;
         parse_property:
+            if (token_is_call_name(s->token.val)) {
+                call_line_num = s->token.line_num;
+                call_col_num = token_col_num(s);
+            } else {
+                call_line_num = -1;
+            }
             if (s->token.val == TOK_PRIVATE_NAME) {
                 /* private class field */
                 if (get_prev_opcode(fd) == OP_get_super) {
@@ -28500,6 +28545,7 @@ static __exception int js_parse_postfix_expr(JSParseState *s, int parse_flags)
             bool is_str_key;
 
         parse_array_access:
+            call_line_num = -1;
             prev_op = get_prev_opcode(fd);
             if (has_optional_chain) {
                 optional_chain_test(s, &optional_chaining_label, 1);
@@ -28644,7 +28690,7 @@ static __exception int js_parse_var(JSParseState *s, int parse_flags, int tok,
 /* allowed parse_flags: PF_POW_ALLOWED, PF_POW_FORBIDDEN */
 static __exception int js_parse_unary(JSParseState *s, int parse_flags)
 {
-    int op;
+    int op, await_line_num, await_col_num;
 
     switch(s->token.val) {
     case '+':
@@ -28723,10 +28769,15 @@ static __exception int js_parse_unary(JSParseState *s, int parse_flags)
             return js_parse_error(s, "unexpected 'await' keyword");
         if (!s->cur_func->in_function_body)
             return js_parse_error(s, "await in default expression");
+        await_line_num = s->token.line_num;
+        await_col_num = token_col_num(s);
         if (next_token(s))
             return -1;
         if (js_parse_unary(s, PF_POW_FORBIDDEN))
             return -1;
+        /* async stack traces place a suspended function at its 'await',
+           as V8 does */
+        emit_source_loc_at(s, await_line_num, await_col_num);
         emit_op(s, OP_await);
         s->cur_func->has_await = true;
         parse_flags = 0;
