@@ -36,12 +36,13 @@
             padding = options.padding
             if (padding !== undefined) check(padding, "bad padding")
         }
-        let keys = []
-        let count = 0
-        let iters = []
-        let nexts = []
-        let pads = []
-        for (let key of getOwnPropertyKeys(iterables)) keys[count++] = key
+        // internal lists: a fresh array is only written below its length, and
+        // [[Set]] on a null-prototype object never reaches Object.prototype
+        let keys = getOwnPropertyKeys(iterables)
+        let count = keys.length
+        let iters = {__proto__: null}
+        let nexts = {__proto__: null}
+        let pads = {__proto__: null}
         try {
             for (let i = 0; i < count; i++) {
                 let del = true

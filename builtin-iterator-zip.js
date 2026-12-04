@@ -1,4 +1,5 @@
-;(function(IteratorHelper, InternalError, TypeError, call, Symbol·iterator) {
+;(function(IteratorHelper, InternalError, TypeError, call, Object·defineProperty,
+           Symbol·iterator) {
     function check(v, s) {
         if (typeof v === "object" && v !== null) return
         throw new TypeError(s)
@@ -11,6 +12,12 @@
         } catch (e) {
             return e
         }
+    }
+    // like CreateDataPropertyOrThrow, unlike [[Set]], this ignores the
+    // prototype chain
+    function define(obj, i, value) {
+        Object·defineProperty(obj, i, {__proto__: null, value, writable: true,
+                                       enumerable: true, configurable: true})
     }
     function closeall(iters, count) {
         let ex = undefined
@@ -35,9 +42,11 @@
             padding = options.padding
             if (padding !== undefined) check(padding, "bad padding")
         }
-        let pads = []
-        let iters = []
-        let nexts = []
+        // internal lists: [[Set]] on a null-prototype object never reaches
+        // Object.prototype
+        let pads = {__proto__: null}
+        let iters = {__proto__: null}
+        let nexts = {__proto__: null}
         let count = 0
         let paddingiter = undefined
         let iterablesiter = iterables[Symbol·iterator]()
@@ -130,7 +139,7 @@
                     let iter = iters[i]
                     if (!iter) {
                         if (mode !== "longest") throw new InternalError("bug")
-                        results[i] = pads[i]
+                        define(results, i, pads[i])
                         continue
                     }
                     let result
@@ -149,7 +158,7 @@
                             closeall(iters, count)
                             throw new TypeError("mismatched inputs")
                         }
-                        results[i] = result.value
+                        define(results, i, result.value)
                         values++
                         continue
                     }
@@ -167,7 +176,7 @@
                             state = 3 // complete
                             return {value:undefined, done:true}
                         }
-                        results[i] = pads[i]
+                        define(results, i, pads[i])
                         break
                     case "strict":
                         if (values > 0) {

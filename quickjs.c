@@ -557,14 +557,6 @@ struct JSContext {
     uint16_t binary_object_count;
     uint32_t binary_object_size : 31;
 
-    /* true if the array prototype is "normal":
-       - no small index properties which are get/set or non writable
-       - its prototype is Object.prototype
-       - Object.prototype has no small index properties which are get/set or non writable
-       - the prototype of Object.prototype is null (always true as it is immutable)
-    */
-    uint8_t std_array_prototype : 1;
-
     JSShape *array_shape;   /* initial shape for Array objects */
     JSShape *arguments_shape;  /* shape for arguments objects */
     JSShape *mapped_arguments_shape;  /* shape for mapped arguments objects */
@@ -1131,7 +1123,13 @@ struct JSObject {
     /* ref_count/gc_obj_type/mark live in the allocator block header; the object
        body keeps only the GC list link plus the object's own flags. */
     JSGCObjectHeader header; /* {link}; must come first so &p->header == p */
-    uint8_t is_prototype : 1; /* object may be used as prototype */
+    /* set on a context's Array.prototype while it has no index properties
+       other than plain data elements, its prototype has never changed and
+       the context's Object.prototype has never had an index property.
+       Appending to a fast array whose prototype has this flag need not
+       look up the prototype chain. */
+    uint8_t is_std_array_prototype : 1;
+    uint8_t is_object_prototype : 1; /* Object.prototype of a context */
     uint8_t extensible : 1;
     uint8_t free_mark : 1; /* only used when freeing objects with cycles */
     uint8_t is_exotic : 1; /* true if object has exotic property handlers */
@@ -1390,8 +1388,7 @@ static JSValue js_regexp_constructor_internal(JSContext *ctx, JSValueConst ctor,
 static void gc_decref(JSRuntime *rt);
 static int JS_NewClass1(JSRuntime *rt, JSClassID class_id,
                         const JSClassDef *class_def, JSAtom name);
-static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
-                             int argc, JSValueConst *argv, int unshift);
+static int js_array_append(JSContext *ctx, JSValueConst obj, JSValue val);
 static JSValue js_array_constructor(JSContext *ctx, JSValueConst new_target,
                                     int argc, JSValueConst *argv);
 static JSValue js_error_constructor(JSContext *ctx, JSValueConst new_target,
@@ -2988,6 +2985,11 @@ static inline void set_value(JSContext *ctx, JSValue *pval, JSValue new_val)
 void JS_SetClassProto(JSContext *ctx, JSClassID class_id, JSValue obj)
 {
     assert(class_id < ctx->rt->class_count);
+    /* add_property() finds a context's Array.prototype through its
+       class_proto entries, so it would lose track of the old one */
+    if ((class_id == JS_CLASS_ARRAY || class_id == JS_CLASS_OBJECT) &&
+        JS_IsObject(ctx->class_proto[JS_CLASS_ARRAY]))
+        JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])->is_std_array_prototype = false;
     set_value(ctx, &ctx->class_proto[class_id], obj);
 }
 
@@ -3140,6 +3142,10 @@ void JS_FreeContext(JSContext *ctx)
     JS_FreeValue(ctx, ctx->error_back_trace);
     JS_FreeValue(ctx, ctx->error_prepare_stack);
     JS_FreeValue(ctx, ctx->error_stack_trace_limit);
+    /* objects of this context can outlive it, and add_property() can no
+       longer find its Array.prototype once it leaves the context list */
+    if (JS_IsObject(ctx->class_proto[JS_CLASS_ARRAY]))
+        JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])->is_std_array_prototype = false;
     for(i = 0; i < rt->class_count; i++) {
         JS_FreeValue(ctx, ctx->class_proto[i]);
     }
@@ -6351,7 +6357,8 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->is_uncatchable_error = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
-    p->is_prototype = 0;
+    p->is_std_array_prototype = 0;
+    p->is_object_prototype = 0;
     p->first_weak_ref = NULL;
     p->u.opaque = NULL;
     p->shape = sh;
@@ -8908,7 +8915,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     sh = p->shape;
     if (sh->proto == proto)
         return true;
-    if (p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])) {
+    if (p->is_object_prototype) {
         if (throw_flag) {
             JS_ThrowTypeError(ctx, "immutable prototype object 'Object.prototype' cannot have its prototype set");
             return -1;
@@ -8947,14 +8954,7 @@ static int JS_SetPrototypeInternal(JSContext *ctx, JSValueConst obj,
     if (sh->proto)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_OBJECT, sh->proto));
     sh->proto = proto;
-    if (proto)
-        proto->is_prototype = true;
-    if (p->is_prototype) {
-        /* track modification of Array.prototype */
-        if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
-            ctx->std_array_prototype = false;
-        }
-    }
+    p->is_std_array_prototype = false;
     return true;
 }
 
@@ -9236,6 +9236,9 @@ static JSValue js_bytecode_autoinit(JSContext *ctx, JSObject *p, JSAtom atom,
                                      1, JS_CFUNC_constructor_or_func_magic,
                                      JS_TYPE_ERROR),
                 JS_NewCFunction(ctx, js_call_function, "call", 2),
+                JS_NewCFunctionMagic(ctx, js_object_defineProperty,
+                                     "Object.defineProperty", 3,
+                                     JS_CFUNC_generic_magic, 0),
                 JS_AtomToValue(ctx, JS_ATOM_Symbol_iterator),
             };
             JSValue result = js_bytecode_eval(ctx, qjsc_builtin_iterator_zip,
@@ -10346,13 +10349,28 @@ static JSProperty *add_property(JSContext *ctx,
 {
     JSShape *sh, *new_sh;
 
-    if (unlikely(p->is_prototype)) {
-        /* track addition of small integer properties to
-           Array.prototype and Object.prototype */
-        if (unlikely((p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
-                      p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])) &&
-                     __JS_AtomIsTaggedInt(prop))) {
-            ctx->std_array_prototype = false;
+    if (unlikely(__JS_AtomIsTaggedInt(prop))) {
+        if (unlikely(p->is_std_array_prototype)) {
+            p->is_std_array_prototype = false;
+        } else if (unlikely(p->is_object_prototype)) {
+            /* p is usually the Object.prototype of ctx, but can be
+               another context's */
+            JSContext *ctx1 = ctx;
+            struct list_head *el;
+            if (!JS_IsObject(ctx->class_proto[JS_CLASS_OBJECT]) ||
+                JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT]) != p) {
+                ctx1 = NULL;
+                list_for_each(el, &ctx->rt->context_list) {
+                    JSContext *ctx2 = list_entry(el, JSContext, link);
+                    if (JS_IsObject(ctx2->class_proto[JS_CLASS_OBJECT]) &&
+                        JS_VALUE_GET_OBJ(ctx2->class_proto[JS_CLASS_OBJECT]) == p) {
+                        ctx1 = ctx2;
+                        break;
+                    }
+                }
+            }
+            if (ctx1 && JS_IsObject(ctx1->class_proto[JS_CLASS_ARRAY]))
+                JS_VALUE_GET_OBJ(ctx1->class_proto[JS_CLASS_ARRAY])->is_std_array_prototype = false;
         }
     }
     sh = p->shape;
@@ -10401,10 +10419,7 @@ static no_inline __exception int convert_fast_array_to_array(JSContext *ctx,
     JSShape *sh;
     uint32_t i, len, new_count;
 
-    /* track modification of Array.prototype */
-    if (unlikely(p == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]))) {
-        ctx->std_array_prototype = false;
-    }
+    p->is_std_array_prototype = false;
     if (js_shape_prepare_update(ctx, p, NULL))
         return -1;
     len = p->u.array.count;
@@ -10663,6 +10678,18 @@ static int expand_fast_array(JSContext *ctx, JSObject *p, uint32_t new_len)
     p->u.array.u.values = new_array_prop;
     p->u.array.u1.size = new_size;
     return 0;
+}
+
+/* true if an element can be appended to the fast array 'p' without
+   looking up its prototype chain */
+static inline bool can_extend_fast_array(JSObject *p)
+{
+    JSObject *proto;
+
+    if (!p->extensible)
+        return false;
+    proto = p->shape->proto;
+    return !proto || proto->is_std_array_prototype;
 }
 
 /* Preconditions: 'p' must be of class JS_CLASS_ARRAY, p->fast_array =
@@ -11033,9 +11060,7 @@ int JS_SetPropertyValue(JSContext *ctx, JSValueConst this_obj,
                 /* fast path to add an element to the array */
                 if (unlikely(idx != (uint32_t)p->u.array.count ||
                              !p->fast_array ||
-                             !p->extensible ||
-                             p->shape->proto != JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) ||
-                             !ctx->std_array_prototype)) {
+                             !can_extend_fast_array(p))) {
                     goto slow_path;
                 }
                 /* add element */
@@ -11264,6 +11289,8 @@ static int JS_CreateProperty(JSContext *ctx, JSObject *p,
                 JSShapeProperty *pslen;
             generic_array:
                 /* update the length field */
+                if (!p->extensible)
+                    goto not_extensible;
                 plen = &p->prop[0];
                 JS_ToUint32(ctx, &len, plen->u.value);
                 if ((idx + 1) > len) {
@@ -20166,9 +20193,7 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
                         if (likely(p->class_id == JS_CLASS_ARRAY &&
                                    idx == (uint32_t)p->u.array.count &&
                                    p->fast_array &&
-                                   p->extensible &&
-                                   p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
-                                   ctx->std_array_prototype)) {
+                                   can_extend_fast_array(p))) {
                             /* fast path to add an element */
                             uint32_t array_len;
                             if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT)) {
@@ -42027,7 +42052,7 @@ static JSValue js_object_getOwnPropertySymbols(JSContext *ctx, JSValueConst this
 static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
                                  int argc, JSValueConst *argv)
 {
-    JSValue res, iter, next, groups, k, v, prop;
+    JSValue iter, next, groups, k, v, prop;
     JSValueConst cb, args[2];
     int64_t idx;
     int done;
@@ -42087,10 +42112,8 @@ static JSValue js_object_groupBy(JSContext *ctx, JSValueConst this_val,
             }
         }
 
-        res = js_array_push(ctx, prop, 1, vc(&v), /*unshift*/0);
-        if (JS_IsException(res))
+        if (js_array_append(ctx, prop, js_dup(v)) < 0)
             goto exception;
-        // res is an int64
 
         JS_FreeValue(ctx, prop);
         JS_FreeValue(ctx, k);
@@ -43471,7 +43494,7 @@ static JSValue js_array_constructor(JSContext *ctx, JSValueConst new_target,
             goto fail;
     } else {
         for(i = 0; i < argc; i++) {
-            if (JS_SetPropertyUint32(ctx, obj, i, js_dup(argv[i])) < 0)
+            if (js_array_append(ctx, obj, js_dup(argv[i])) < 0)
                 goto fail;
         }
     }
@@ -44556,6 +44579,26 @@ static JSValue js_array_pop(JSContext *ctx, JSValueConst this_val,
     return JS_EXCEPTION;
 }
 
+/* Append 'val' to the end of the array 'obj' the way the spec appends to
+   an internal list or uses CreateDataPropertyOrThrow: unlike push, it
+   does not look up the prototype chain. */
+static int js_array_append(JSContext *ctx, JSValueConst obj, JSValue val)
+{
+    JSObject *p = JS_VALUE_GET_OBJ(obj);
+    int64_t len;
+
+    if (likely(p->class_id == JS_CLASS_ARRAY && p->fast_array &&
+               p->extensible &&
+               JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
+               JS_VALUE_GET_INT(p->prop[0].u.value) == p->u.array.count))
+        return add_fast_array_element(ctx, p, val, JS_PROP_THROW);
+    if (js_get_length64(ctx, &len, obj)) {
+        JS_FreeValue(ctx, val);
+        return -1;
+    }
+    return JS_CreateDataPropertyUint32(ctx, obj, len, val, JS_PROP_THROW);
+}
+
 static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
                              int argc, JSValueConst *argv, int unshift)
 {
@@ -44568,9 +44611,7 @@ static JSValue js_array_push(JSContext *ctx, JSValueConst this_val,
         JSObject *p = JS_VALUE_GET_OBJ(this_val);
         if (likely(p->class_id == JS_CLASS_ARRAY &&
                    p->fast_array &&
-                   p->extensible &&
-                   p->shape->proto == JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY]) &&
-                   ctx->std_array_prototype)) {
+                   can_extend_fast_array(p))) {
             uint32_t array_len, new_len;
             if (likely(JS_VALUE_GET_TAG(p->prop[0].u.value) == JS_TAG_INT &&
                        (get_shape_prop(p->shape)->flags & JS_PROP_WRITABLE))) {
@@ -50510,8 +50551,9 @@ static JSValue js_regexp_Symbol_match(JSContext *ctx, JSValueConst this_val,
             if (JS_IsException(matchStr))
                 goto exception;
             isEmpty = JS_IsEmptyString(matchStr);
-            if (JS_SetPropertyInt64(ctx, A, n++, matchStr) < 0)
+            if (js_array_append(ctx, A, matchStr) < 0)
                 goto exception;
+            n++;
             if (isEmpty) {
                 int64_t thisIndex, nextIndex;
                 if (JS_ToLengthFree(ctx, &thisIndex,
@@ -51970,8 +52012,7 @@ static int js_json_to_str(JSContext *ctx, JSONStringifyContext *jsc,
             sep = js_dup(jsc->empty);
             sep1 = js_dup(jsc->empty);
         }
-        v = js_array_push(ctx, jsc->stack, 1, vc(&val), 0);
-        if (check_exception_free(ctx, v))
+        if (js_array_append(ctx, jsc->stack, js_dup(val)) < 0)
             goto exception;
         ret = js_is_array(ctx, val);
         if (ret < 0)
@@ -52108,7 +52149,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
     JSONStringifyContext jsc_s, *jsc = &jsc_s;
     JSValue val, v, space, ret, wrapper;
     int res;
-    int64_t i, j, n;
+    int64_t i, n;
 
     jsc->replacer_func = JS_UNDEFINED;
     jsc->stack = JS_UNDEFINED;
@@ -52136,7 +52177,7 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                 goto exception;
             if (js_get_length64(ctx, &n, replacer))
                 goto exception;
-            for (i = j = 0; i < n; i++) {
+            for (i = 0; i < n; i++) {
                 JSValue present;
                 v = JS_GetPropertyInt64(ctx, replacer, i);
                 if (JS_IsException(v))
@@ -52167,7 +52208,8 @@ JSValue JS_JSONStringify(JSContext *ctx, JSValueConst obj,
                     goto exception;
                 }
                 if (!JS_ToBoolFree(ctx, present)) {
-                    JS_SetPropertyInt64(ctx, jsc->property_list, j++, v);
+                    if (js_array_append(ctx, jsc->property_list, v) < 0)
+                        goto exception;
                 } else {
                     JS_FreeValue(ctx, v);
                 }
@@ -54238,10 +54280,8 @@ static JSValue js_map_groupBy(JSContext *ctx, JSValueConst this_val,
             JS_FreeValue(ctx, res);
         }
 
-        res = js_array_push(ctx, prop, 1, vc(&v), /*unshift*/0);
-        if (JS_IsException(res))
+        if (js_array_append(ctx, prop, js_dup(v)) < 0)
             goto exception;
-        // res is an int64
 
         JS_FreeValue(ctx, prop);
         JS_FreeValue(ctx, k);
@@ -59145,6 +59185,7 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
                                     countof(js_object_proto_funcs) + 1);
     if (JS_IsException(ctx->class_proto[JS_CLASS_OBJECT]))
         return -1;
+    JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_OBJECT])->is_object_prototype = true;
 
     /* 2 more properties: caller and arguments */
     ctx->function_proto = JS_NewCFunction3(ctx, js_function_proto, "", 0,
@@ -59184,7 +59225,9 @@ static int JS_AddIntrinsicBasicObjects(JSContext *ctx)
     ctx->class_proto[JS_CLASS_ARRAY] =
         JS_NewObjectProtoClass(ctx, ctx->class_proto[JS_CLASS_OBJECT],
                                JS_CLASS_ARRAY);
-    ctx->std_array_prototype = true;
+    if (JS_IsException(ctx->class_proto[JS_CLASS_ARRAY]))
+        return -1;
+    JS_VALUE_GET_OBJ(ctx->class_proto[JS_CLASS_ARRAY])->is_std_array_prototype = true;
 
     static const JSShapeProperty array_props[] = {
         {.atom=JS_ATOM_length,          .flags=JS_PROP_WRITABLE|JS_PROP_LENGTH},
