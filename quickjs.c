@@ -40180,6 +40180,8 @@ static JSValue JS_ReadArray(BCReaderState *s, int tag)
     bool is_template;
 
     obj = JS_NewArray(ctx);
+    if (JS_IsException(obj))
+        goto fail;
     if (BC_add_object_ref(s, obj))
         goto fail;
     is_template = (tag == BC_TAG_TEMPLATE_OBJECT);
