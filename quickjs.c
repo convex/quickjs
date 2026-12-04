@@ -39776,7 +39776,7 @@ static uint32_t bc_csum(const uint8_t *p, size_t n)
     size_t i;
 
     h = 0;
-    for (i = 0; i+4 < n; i += 4) {
+    for (i = 0; i + 4 <= n; i += 4) {
         h += get_u32(p+i);
         h *= 0x9e370001;
     }
