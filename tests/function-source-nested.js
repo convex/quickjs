@@ -95,13 +95,10 @@ function eval_bytecode(src) {
     return std.evalScript(read, {eval_function: true});
 }
 
-function check_separate_segments() {
-    // Exceed JS_SOURCE_SEGMENT_GAP so the top-level functions use separate segments.
-    const pad = "x".repeat(1000);
+function check_separate_buffers() {
+    // Each top-level function has its own source buffer.
     const src = `var a = function a() { return () => 1; };
-var pad1 = "${pad}";
 var b = (y) => { return function c() { return y; }; };
-var pad2 = "${pad}";
 var E = class E { m() { return 2; } };
 [a, b, E];`;
     const check_sources = ([a, b, E]) => {
@@ -116,8 +113,44 @@ var E = class E { m() { return 2; } };
     check_sources(eval_bytecode(src));
 }
 
+function check_bytecode_shares_source() {
+    const text = "function f() { return function g() { return () => 1; }; }";
+    const compiled = std.evalScript(`(${text})`, {compile_only: true});
+    const buf = bjson.write(compiled, bjson.WRITE_OBJ_BYTECODE);
+    const tab = new Uint8Array(buf);
+    const find = (from) => {
+        for (let i = from; i + text.length <= tab.length; i++) {
+            let j = 0;
+            while (j < text.length && tab[i + j] === text.charCodeAt(j))
+                j++;
+            if (j === text.length)
+                return i;
+        }
+        return -1;
+    };
+    // f, g and the arrow function share one copy of the text, which
+    // follows its length.
+    const i = find(0);
+    assert(i > 0, true);
+    assert(find(i + 1), -1);
+    assert(tab[i - 1], text.length);
+
+    // A length of 0 refers to the previous buffer, and there is none. A
+    // checksum of 0xffffffff is exempt from verification.
+    tab[i - 1] = 0;
+    tab.fill(0xff, 1, 5);
+    let message;
+    try {
+        bjson.read(buf, 0, buf.byteLength, bjson.READ_OBJ_BYTECODE);
+    } catch (e) {
+        message = String(e);
+    }
+    assert(message, "SyntaxError: invalid source range");
+}
+
 check_function_sources(std.evalScript(src));
-check_separate_segments();
+check_separate_buffers();
+check_bytecode_shares_source();
 check_outlives_outer();
 check_function_constructor();
 check_function_sources(eval_bytecode(src));

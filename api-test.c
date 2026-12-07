@@ -1515,16 +1515,14 @@ static void function_source_accounting(void)
     free(src);
 }
 
-// Functions share a source buffer across a gap of up to 256 bytes
-// (JS_SOURCE_SEGMENT_GAP); a larger gap is left out of the copy.
-static void function_source_gap(void)
+// Text between functions is left out of their source buffers.
+static void function_source_between_functions(void)
 {
     static const char a[] = "function a(){return 1}";
     static const char b[] = "function b(){return 2}";
-    enum { max_gap = 256 };
-    static const int gaps[] = { 0, max_gap, max_gap + 1 };
+    static const int gaps[] = { 0, 4096 };
     int64_t size[countof(gaps)];
-    char src[sizeof(a) + sizeof(b) + max_gap + 1];
+    char src[sizeof(a) + sizeof(b) + 4096];
     JSMemoryUsage stats;
     JSRuntime *rt;
     JSContext *ctx;
@@ -1563,8 +1561,50 @@ static void function_source_gap(void)
         JS_FreeContext(ctx);
         JS_FreeRuntime(rt);
     }
-    assert(size[1] - size[0] >= max_gap);
-    assert(size[2] - size[0] < max_gap);
+    assert(size[0] == size[1]);
+}
+
+// A function's source is freed with it while the function next to it lives.
+static void function_source_release(void)
+{
+    enum { padding = 64 * 1024 };
+    JSMemoryUsage stats1, stats2;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue ret;
+    const char *str;
+    char *src, *p;
+
+    src = malloc(padding + 128);
+    assert(src);
+    p = src;
+    p += sprintf(p, "var a = function(){/*");
+    memset(p, 'x', padding);
+    p += padding;
+    p += sprintf(p, "*/}; var b = function(){return 2};");
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    ret = JS_Eval(ctx, src, p - src, "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_ComputeMemoryUsage(rt, &stats1);
+    ret = eval(ctx, "a = null");
+    JS_FreeValue(ctx, ret);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats2);
+    assert(stats1.js_func_size - stats2.js_func_size > padding);
+
+    ret = eval(ctx, "b.toString()");
+    str = JS_ToCString(ctx, ret);
+    assert(str);
+    assert(!strcmp(str, "function(){return 2}"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, ret);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(src);
 }
 
 // The length is rejected before the input is read, so the input does not
@@ -3691,7 +3731,8 @@ int main(void)
     dom_exception_added_twice();
     large_allocation_accounting();
     function_source_accounting();
-    function_source_gap();
+    function_source_between_functions();
+    function_source_release();
     source_too_large();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
