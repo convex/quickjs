@@ -1515,6 +1515,83 @@ static void function_source_accounting(void)
     free(src);
 }
 
+// Functions share a source buffer across a gap of up to 256 bytes
+// (JS_SOURCE_SEGMENT_GAP); a larger gap is left out of the copy.
+static void function_source_gap(void)
+{
+    static const char a[] = "function a(){return 1}";
+    static const char b[] = "function b(){return 2}";
+    enum { max_gap = 256 };
+    static const int gaps[] = { 0, max_gap, max_gap + 1 };
+    int64_t size[countof(gaps)];
+    char src[sizeof(a) + sizeof(b) + max_gap + 1];
+    JSMemoryUsage stats;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue fn, ret;
+    const char *str;
+    size_t i, len;
+
+    for (i = 0; i < countof(gaps); i++) {
+        len = 0;
+        memcpy(src + len, a, strlen(a));
+        len += strlen(a);
+        memset(src + len, ' ', gaps[i]);
+        len += gaps[i];
+        memcpy(src + len, b, strlen(b));
+        len += strlen(b);
+        src[len] = '\0';
+
+        rt = new_runtime();
+        ctx = JS_NewContext(rt);
+        fn = JS_Eval(ctx, src, len, "<input>",
+                     JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(fn));
+        JS_ComputeMemoryUsage(rt, &stats);
+        size[i] = stats.js_func_size;
+
+        ret = JS_EvalFunction(ctx, fn);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        ret = eval(ctx, "a.toString() + '|' + b.toString()");
+        str = JS_ToCString(ctx, ret);
+        assert(str);
+        assert(!strcmp(str, "function a(){return 1}|function b(){return 2}"));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, ret);
+
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    assert(size[1] - size[0] >= max_gap);
+    assert(size[2] - size[0] < max_gap);
+}
+
+// The length is rejected before the input is read, so the input does not
+// need to be that long.
+static void source_too_large(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret, exc, name;
+    const char *str;
+
+    ret = JS_Eval(ctx, "", (size_t)INT32_MAX + 1, "<input>",
+                  JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsException(ret));
+    exc = JS_GetException(ctx);
+    name = JS_GetPropertyStr(ctx, exc, "name");
+    str = JS_ToCString(ctx, name);
+    assert(str);
+    assert(!strcmp(str, "RangeError"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, name);
+    JS_FreeValue(ctx, exc);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void backtrace_oom_current_exception(void)
 {
     static const char setup_code[] =
@@ -3614,6 +3691,8 @@ int main(void)
     dom_exception_added_twice();
     large_allocation_accounting();
     function_source_accounting();
+    function_source_gap();
+    source_too_large();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
     proxy_own_keys_huge_length();

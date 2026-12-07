@@ -295,22 +295,25 @@ function bjson_test_fuzz()
 
 function bjson_test_csum()
 {
-    var buf = bjson.write("fortytwo");
-    var tab = new Uint8Array(buf);
-    for (var i = 5; i < tab.length; i++) {
-        for (var k = 0; k < 256; k++) {
-            var t = tab[i];
-            if (t == k)
-                continue;
-            tab[i] = k;
-            var caught = false;
-            try {
-                bjson.read(buf, 0, buf.byteLength);
-            } catch (e) {
-                caught = /checksum error/.test(e.message);
+    // four consecutive lengths cover every payload length modulo 4
+    for (var str of ["fortytwo", "fortytwo1", "fortytwo12", "fortytwo123"]) {
+        var buf = bjson.write(str);
+        var tab = new Uint8Array(buf);
+        for (var i = 5; i < tab.length; i++) {
+            for (var k = 0; k < 256; k++) {
+                var t = tab[i];
+                if (t == k)
+                    continue;
+                tab[i] = k;
+                var caught = false;
+                try {
+                    bjson.read(buf, 0, buf.byteLength);
+                } catch (e) {
+                    caught = /checksum error/.test(e.message);
+                }
+                assert(caught);
+                tab[i] = t;
             }
-            assert(caught);
-            tab[i] = t;
         }
     }
 }
