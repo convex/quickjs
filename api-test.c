@@ -1468,6 +1468,170 @@ static void large_allocation_accounting(void)
     JS_FreeRuntime(rt);
 }
 
+// The padding dominates bytecode size, so counting shared source twice
+// exceeds the upper bound below.
+static void function_source_accounting(void)
+{
+    enum { depth = 32, padding = 64 * 1024 };
+    JSMemoryUsage stats1, stats2;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue fn, ret;
+    char *src, *p;
+    int i;
+
+    src = malloc(depth * 32 + padding + 64);
+    assert(src);
+    p = src;
+    for (i = 0; i < depth; i++)
+        p += sprintf(p, "function f%d() { ", i);
+    p += sprintf(p, "/*");
+    memset(p, 'x', padding);
+    p += padding;
+    p += sprintf(p, "*/ return 1; ");
+    for (i = 0; i < depth; i++)
+        p += sprintf(p, "}");
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    fn = JS_Eval(ctx, src, p - src, "<input>",
+                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(fn));
+    JS_ComputeMemoryUsage(rt, &stats1);
+    JS_ComputeMemoryUsage(rt, &stats2);
+    assert(stats1.js_func_size == stats2.js_func_size);
+    assert(stats1.js_func_size > padding);
+    assert(stats1.js_func_size < 2 * padding);
+
+    ret = JS_EvalFunction(ctx, fn);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    ret = eval(ctx, "f0.toString().length");
+    assert(JS_VALUE_GET_TAG(ret) == JS_TAG_INT);
+    assert(JS_VALUE_GET_INT(ret) == p - src);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(src);
+}
+
+// Text between functions is left out of their source buffers.
+static void function_source_between_functions(void)
+{
+    static const char a[] = "function a(){return 1}";
+    static const char b[] = "function b(){return 2}";
+    static const int gaps[] = { 0, 4096 };
+    int64_t size[countof(gaps)];
+    char src[sizeof(a) + sizeof(b) + 4096];
+    JSMemoryUsage stats;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue fn, ret;
+    const char *str;
+    size_t i, len;
+
+    for (i = 0; i < countof(gaps); i++) {
+        len = 0;
+        memcpy(src + len, a, strlen(a));
+        len += strlen(a);
+        memset(src + len, ' ', gaps[i]);
+        len += gaps[i];
+        memcpy(src + len, b, strlen(b));
+        len += strlen(b);
+        src[len] = '\0';
+
+        rt = new_runtime();
+        ctx = JS_NewContext(rt);
+        fn = JS_Eval(ctx, src, len, "<input>",
+                     JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+        assert(!JS_IsException(fn));
+        JS_ComputeMemoryUsage(rt, &stats);
+        size[i] = stats.js_func_size;
+
+        ret = JS_EvalFunction(ctx, fn);
+        assert(!JS_IsException(ret));
+        JS_FreeValue(ctx, ret);
+        ret = eval(ctx, "a.toString() + '|' + b.toString()");
+        str = JS_ToCString(ctx, ret);
+        assert(str);
+        assert(!strcmp(str, "function a(){return 1}|function b(){return 2}"));
+        JS_FreeCString(ctx, str);
+        JS_FreeValue(ctx, ret);
+
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+    }
+    assert(size[0] == size[1]);
+}
+
+// A function's source is freed with it while the function next to it lives.
+static void function_source_release(void)
+{
+    enum { padding = 64 * 1024 };
+    JSMemoryUsage stats1, stats2;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue ret;
+    const char *str;
+    char *src, *p;
+
+    src = malloc(padding + 128);
+    assert(src);
+    p = src;
+    p += sprintf(p, "var a = function(){/*");
+    memset(p, 'x', padding);
+    p += padding;
+    p += sprintf(p, "*/}; var b = function(){return 2};");
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    ret = JS_Eval(ctx, src, p - src, "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(!JS_IsException(ret));
+    JS_FreeValue(ctx, ret);
+    JS_ComputeMemoryUsage(rt, &stats1);
+    ret = eval(ctx, "a = null");
+    JS_FreeValue(ctx, ret);
+    JS_RunGC(rt);
+    JS_ComputeMemoryUsage(rt, &stats2);
+    assert(stats1.js_func_size - stats2.js_func_size > padding);
+
+    ret = eval(ctx, "b.toString()");
+    str = JS_ToCString(ctx, ret);
+    assert(str);
+    assert(!strcmp(str, "function(){return 2}"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, ret);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(src);
+}
+
+// The length is rejected before the input is read, so the input does not
+// need to be that long.
+static void source_too_large(void)
+{
+    JSRuntime *rt = new_runtime();
+    JSContext *ctx = JS_NewContext(rt);
+    JSValue ret, exc, name;
+    const char *str;
+
+    ret = JS_Eval(ctx, "", (size_t)INT32_MAX + 1, "<input>",
+                  JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsException(ret));
+    exc = JS_GetException(ctx);
+    name = JS_GetPropertyStr(ctx, exc, "name");
+    str = JS_ToCString(ctx, name);
+    assert(str);
+    assert(!strcmp(str, "RangeError"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, name);
+    JS_FreeValue(ctx, exc);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+}
+
 static void backtrace_oom_current_exception(void)
 {
     static const char setup_code[] =
@@ -3566,6 +3730,10 @@ int main(void)
     new_errors();
     dom_exception_added_twice();
     large_allocation_accounting();
+    function_source_accounting();
+    function_source_between_functions();
+    function_source_release();
+    source_too_large();
     backtrace_oom_current_exception();
     backtrace_oom_callsite_array();
     proxy_own_keys_huge_length();
