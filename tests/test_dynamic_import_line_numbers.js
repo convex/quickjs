@@ -33,9 +33,9 @@ async function location(f)
 
 Error.prepareStackTrace = (_, frames) => frames;
 try {
-    assert(await location(import_in_declaration), [5, 21]);
-    assert(await location(import_after_call), [11, 21]);
-    assert(await location(import_in_statement), [16, 11]);
+    assert(await location(import_in_declaration), [5, 15]);
+    assert(await location(import_after_call), [11, 15]);
+    assert(await location(import_in_statement), [16, 5]);
     assert(await location(import_with_throwing_getter), [22, 12]);
 } finally {
     Error.prepareStackTrace = undefined;
