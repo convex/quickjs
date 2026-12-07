@@ -886,7 +886,6 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
-/* Refcounted UTF-8 source text. Each function retains its own range. */
 typedef struct JSSourceBuf {
     int ref_count;
     /* JSRuntime.mem_usage_gen of the last JS_ComputeMemoryUsage() that
@@ -22963,8 +22962,6 @@ typedef struct JSFunctionDef {
     bool has_source;
     uint32_t source_off;
     int source_len;
-    /* borrowed from __JS_EvalInternal() while js_create_function() runs */
-    const struct JSSourceSegments *source_segs;
 
     JSModuleDef *module; /* != NULL when parsing a module */
 } JSFunctionDef;
@@ -22995,16 +22992,6 @@ static const JSSourceSegment *js_find_source_segment(const JSSourceSegments *seg
             hi = mid - 1;
     }
     return &segs->tab[lo];
-}
-
-static inline __maybe_unused const char *js_function_def_source(const JSFunctionDef *fd)
-{
-    const JSSourceSegment *seg;
-
-    if (!fd->has_source || !fd->source_segs)
-        return NULL;
-    seg = js_find_source_segment(fd->source_segs, fd->source_off);
-    return seg->buf->data + (fd->source_off - seg->start);
 }
 
 typedef struct JSToken {
@@ -38170,7 +38157,8 @@ static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
 /* create a function object from a function definition. The function
    definition is freed. All the child functions are also created. It
    must be done this way to resolve all the variables. */
-static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
+static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd,
+                                  const JSSourceSegments *source_segs)
 {
     JSValue func_obj;
     JSFunctionBytecode *b;
@@ -38178,6 +38166,11 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int stack_size, scope, idx;
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
+    const JSSourceSegment *seg = fd->has_source
+        ? js_find_source_segment(source_segs, fd->source_off) : NULL;
+#ifdef ENABLE_DUMPS
+    const char *source = seg ? seg->buf->data + (fd->source_off - seg->start) : NULL;
+#endif
 
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
@@ -38227,8 +38220,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
 
         fd1 = list_entry(el, JSFunctionDef, link);
         cpool_idx = fd1->parent_cpool_idx;
-        fd1->source_segs = fd->source_segs;
-        func_obj = js_create_function(ctx, fd1);
+        func_obj = js_create_function(ctx, fd1, source_segs);
         if (JS_IsException(func_obj))
             goto fail;
         /* save it in the constant pool */
@@ -38243,7 +38235,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
                        fd->args, fd->arg_count, fd->vars, fd->var_count,
                        fd->closure_var, fd->closure_var_count,
                        fd->cpool, fd->cpool_count,
-                       js_function_def_source(fd), fd->source_len, fd->line_num,
+                       source, fd->source_len, fd->line_num,
                        fd->label_slots, NULL, 0);
         printf("\n");
     }
@@ -38261,7 +38253,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
                        fd->args, fd->arg_count, fd->vars, fd->var_count,
                        fd->closure_var, fd->closure_var_count,
                        fd->cpool, fd->cpool_count,
-                       js_function_def_source(fd), fd->source_len, fd->line_num,
+                       source, fd->source_len, fd->line_num,
                        fd->label_slots, NULL, 0);
         printf("\n");
     }
@@ -38333,9 +38325,7 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     if (!b->pc2line_buf)
         b->pc2line_buf = fd->pc2line.buf;
     b->pc2line_len = fd->pc2line.size;
-    if (fd->has_source && fd->source_segs) {
-        const JSSourceSegment *seg;
-        seg = js_find_source_segment(fd->source_segs, fd->source_off);
+    if (seg) {
         b->source_buf = js_dup_source_buf(seg->buf);
         b->source_off = fd->source_off - seg->start;
         b->source_len = fd->source_len;
@@ -39013,7 +39003,6 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             else
                 emit_op(s, OP_return);
 
-            /* save the function source code */
             /* the end of the function source code is after the last
                 token of the function source stored into s->last_ptr */
             if (js_parse_set_func_source(s, fd, ptr, s->last_ptr))
@@ -39051,7 +39040,6 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             }
         }
 
-        /* save the function source code */
         if (js_parse_set_func_source(s, fd, ptr, s->buf_ptr))
             goto fail;
 
@@ -39394,8 +39382,7 @@ static void js_free_source_segments(JSRuntime *rt, JSSourceSegments *segs)
     segs->count = 0;
 }
 
-/* Merge overlapping source ranges and gaps of at most 256 bytes to reduce
-   allocations. Larger gaps (e.g. data literals) are excluded from the copy. */
+/* Retain small gaps between function sources to reduce allocations. */
 #define JS_SOURCE_SEGMENT_GAP 256
 
 static int js_new_source_segments(JSContext *ctx, JSParseState *s,
@@ -39542,9 +39529,8 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
         goto fail;
     js_free_rt(ctx->rt, s->func_sources);
     s->func_sources = NULL;
-    fd->source_segs = &source_segs;
     /* create the function object and all the enclosed functions */
-    fun_obj = js_create_function(ctx, fd);
+    fun_obj = js_create_function(ctx, fd, &source_segs);
     js_free_source_segments(ctx->rt, &source_segs);
     if (JS_IsException(fun_obj))
         goto fail1;
@@ -40644,7 +40630,6 @@ static int JS_WriteObjectAtoms(BCWriterState *s)
         }
     }
 
-    /* each function's source is (index, offset) into this table */
     bc_put_leb128(s, s->source_tab_count);
     for(i = 0; i < s->source_tab_count; i++) {
         const JSSourceBuf *sb = s->source_tab[i];

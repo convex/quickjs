@@ -104,8 +104,7 @@ var b = (y) => { return function c() { return y; }; };
 var pad2 = "${pad}";
 var E = class E { m() { return 2; } };
 [a, b, E];`;
-    const check_sources = (fns) => {
-        const [a, b, E] = fns;
+    const check_sources = ([a, b, E]) => {
         assert(a.toString(), "function a() { return () => 1; }");
         assert(a().toString(), "() => 1");
         assert(b.toString(), "(y) => { return function c() { return y; }; }");
