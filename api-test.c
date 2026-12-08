@@ -1468,6 +1468,64 @@ static void large_allocation_accounting(void)
     JS_FreeRuntime(rt);
 }
 
+// A function made of one large literal has few branches, so computing
+// its stack size needs much less memory than its bytecode. Compiling it
+// under a limit 3x the bytecode above what the compiled function keeps
+// fails if that memory grows with the bytecode's length, as two tables
+// of 2 and 4 bytes per bytecode byte did.
+static int compile_large_literal(const char *src, size_t len, size_t extra,
+                                 int64_t *kept, int64_t *code_size)
+{
+    JSMemoryUsage stats;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue fn;
+    int64_t base;
+    int ok;
+
+    rt = new_runtime();
+    ctx = JS_NewContext(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    base = stats.malloc_size;
+    if (extra)
+        JS_SetMemoryLimit(rt, (size_t)base + extra);
+    fn = JS_Eval(ctx, src, len, "<input>",
+                 JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    ok = !JS_IsException(fn);
+    JS_SetMemoryLimit(rt, 0);
+    if (ok && kept) {
+        JS_ComputeMemoryUsage(rt, &stats);
+        *kept = stats.malloc_size - base;
+        *code_size = stats.js_func_code_size;
+    }
+    JS_FreeValue(ctx, fn);
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    return ok;
+}
+
+static void large_literal_stack_size_memory(void)
+{
+    enum { count = 200 * 1000 };
+    int64_t kept, code_size;
+    char *src, *p;
+    int i;
+
+    src = malloc(count * 8 + 64);
+    assert(src);
+    p = src;
+    p += sprintf(p, "function f() { return [");
+    for (i = 0; i < count; i++)
+        p += sprintf(p, "%d,", i);
+    p += sprintf(p, "]; }");
+
+    assert(compile_large_literal(src, p - src, 0, &kept, &code_size));
+    assert(code_size > count);
+    assert(compile_large_literal(src, p - src, kept + 3 * code_size,
+                                 NULL, NULL));
+    free(src);
+}
+
 // The padding dominates bytecode size, so counting shared source twice
 // exceeds the upper bound below.
 static void function_source_accounting(void)
@@ -3730,6 +3788,7 @@ int main(void)
     new_errors();
     dom_exception_added_twice();
     large_allocation_accounting();
+    large_literal_stack_size_memory();
     function_source_accounting();
     function_source_between_functions();
     function_source_release();
