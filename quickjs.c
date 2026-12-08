@@ -37829,20 +37829,138 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
 
 /* compute the maximum stack size needed by the function */
 
+/* Large functions keep stack levels and catch positions at branch targets
+   and at OP_catch, OP_for_of_start, and OP_for_await_of_start, whose state
+   later ops read. Other positions need only a visited bit.
+   Small functions use per-byte tables to avoid scanning for joins. */
+
+#define SS_DENSE_MAX_LEN (64 * 1024)
+
+typedef struct StackSizeEntry {
+    int pos;
+    int stack_len;
+    int catch_pos;
+} StackSizeEntry;
+
 typedef struct StackSizeState {
     int bc_len;
     int stack_len_max;
-    uint16_t *stack_level_tab;
-    int32_t *catch_pos_tab;
-    int *pc_stack;
+    /* dense tables use bytecode positions as indices */
+    bool dense;
+    /* branch targets and catch ops, indexed by bytecode position */
+    uint64_t *join_bits;
+    uint64_t *visited_bits;
+    /* per 64-bit word of join_bits, the number of joins before it */
+    int *join_rank;
+    /* per join, in increasing order of position: the stack level and
+       catch position it was first explored with (0xffff: not yet) */
+    uint16_t *join_level;
+    int32_t *join_catch;
+    StackSizeEntry *pc_stack;
     int pc_stack_len;
     int pc_stack_size;
 } StackSizeState;
+
+static inline bool ss_test_bit(const uint64_t *bits, int pos)
+{
+    return (bits[pos >> 6] >> (pos & 63)) & 1;
+}
+
+static inline void ss_set_bit(uint64_t *bits, int pos)
+{
+    bits[pos >> 6] |= (uint64_t)1 << (pos & 63);
+}
+
+static int ss_branch_target(const uint8_t *bc_buf, int pos, int op)
+{
+    switch(op) {
+    case OP_goto:
+    case OP_if_true:
+    case OP_if_false:
+    case OP_gosub:
+    case OP_catch:
+    case OP_iterator_get_value_done:
+        return pos + 1 + (int)get_u32(bc_buf + pos + 1);
+    case OP_goto16:
+        return pos + 1 + (int16_t)get_u16(bc_buf + pos + 1);
+    case OP_goto8:
+    case OP_if_true8:
+    case OP_if_false8:
+        return pos + 1 + (int8_t)bc_buf[pos + 1];
+    case OP_with_get_var:
+    case OP_with_delete_var:
+    case OP_with_make_ref:
+    case OP_with_get_ref:
+    case OP_with_get_ref_undef:
+    case OP_with_put_var:
+        return pos + 5 + (int)get_u32(bc_buf + pos + 5);
+    default:
+        return -1;
+    }
+}
+
+static inline int ss_join_index(const StackSizeState *s, int pos)
+{
+    uint64_t below = ((uint64_t)1 << (pos & 63)) - 1;
+
+    if (s->dense)
+        return pos;
+    return s->join_rank[pos >> 6] + popcount64(s->join_bits[pos >> 6] & below);
+}
+
+/* Bytecode is contiguous, as JS_WriteFunctionBytecode also requires.
+   Exploration reports invalid ops if they are reachable.
+   Returns the number of joins, or -1 on allocation failure. */
+static __exception int ss_find_joins(JSContext *ctx, StackSizeState *s,
+                                    const uint8_t *bc_buf)
+{
+    int pos, op, size, target, i, n_words, k;
+
+    n_words = (s->bc_len + 63) >> 6;
+    ss_set_bit(s->join_bits, 0);
+    for (pos = 0; pos < s->bc_len; pos += size) {
+        op = bc_buf[pos];
+        if (op == 0 || op >= OP_COUNT)
+            break;
+        size = short_opcode_info(op).size;
+        if (pos + size > s->bc_len)
+            break;
+        target = ss_branch_target(bc_buf, pos, op);
+        if (target >= 0 && target < s->bc_len)
+            ss_set_bit(s->join_bits, target);
+        if (op == OP_catch || op == OP_for_of_start ||
+            op == OP_for_await_of_start)
+            ss_set_bit(s->join_bits, pos);
+    }
+
+    s->join_rank = js_malloc(ctx, sizeof(s->join_rank[0]) * n_words);
+    if (!s->join_rank)
+        return -1;
+    k = 0;
+    for (i = 0; i < n_words; i++) {
+        s->join_rank[i] = k;
+        k += popcount64(s->join_bits[i]);
+    }
+    return k;
+}
+
+static inline int ss_catch_level(const StackSizeState *s, int catch_pos)
+{
+    return s->join_level[ss_join_index(s, catch_pos)];
+}
+
+static inline int ss_outer_catch(const StackSizeState *s, int catch_pos)
+{
+    return s->join_catch[ss_join_index(s, catch_pos)];
+}
 
 /* 'op' is only used for error indication */
 static __exception int ss_check(JSContext *ctx, StackSizeState *s,
                                 int pos, int op, int stack_len, int catch_pos)
 {
+    StackSizeEntry *e;
+    int k;
+
     if ((unsigned)pos >= s->bc_len) {
         JS_ThrowInternalError(ctx, "bytecode buffer overflow (op=%d, pc=%d)", op, pos);
         return -1;
@@ -37854,30 +37972,40 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
             return -1;
         }
     }
-    if (s->stack_level_tab[pos] != 0xffff) {
-        /* already explored: check that the stack size is consistent */
-        if (s->stack_level_tab[pos] != stack_len) {
-            JS_ThrowInternalError(ctx, "inconsistent stack size: %d %d (pc=%d)",
-                                  s->stack_level_tab[pos], stack_len, pos);
-            return -1;
-        } else if (s->catch_pos_tab[pos] != catch_pos) {
-            JS_ThrowInternalError(ctx, "inconsistent catch position: %d %d (pc=%d)",
-                                  s->catch_pos_tab[pos], catch_pos, pos);
-            return -1;
-        } else {
-            return 0;
+    if (s->dense || ss_test_bit(s->join_bits, pos)) {
+        k = ss_join_index(s, pos);
+        if (s->join_level[k] != 0xffff) {
+            if (s->join_level[k] != stack_len) {
+                JS_ThrowInternalError(ctx, "inconsistent stack size: %d %d (pc=%d)",
+                                      s->join_level[k], stack_len, pos);
+                return -1;
+            } else if (s->join_catch[k] != catch_pos) {
+                JS_ThrowInternalError(ctx, "inconsistent catch position: %d %d (pc=%d)",
+                                      s->join_catch[k], catch_pos, pos);
+                return -1;
+            } else {
+                return 0;
+            }
         }
+        s->join_level[k] = stack_len;
+        s->join_catch[k] = catch_pos;
+    } else {
+        /* A second visit here means the scan and exploration decoded
+           the bytecode differently: only the preceding op falls through. */
+        if (ss_test_bit(s->visited_bits, pos)) {
+            JS_ThrowInternalError(ctx, "unexpected branch target (op=%d, pc=%d)", op, pos);
+            return -1;
+        }
+        ss_set_bit(s->visited_bits, pos);
     }
 
-    /* mark as explored and store the stack size */
-    s->stack_level_tab[pos] = stack_len;
-    s->catch_pos_tab[pos] = catch_pos;
-
-    /* queue the new PC to explore */
     if (js_resize_array(ctx, (void **)&s->pc_stack, sizeof(s->pc_stack[0]),
                         &s->pc_stack_size, s->pc_stack_len + 1))
         return -1;
-    s->pc_stack[s->pc_stack_len++] = pos;
+    e = &s->pc_stack[s->pc_stack_len++];
+    e->pos = pos;
+    e->stack_len = stack_len;
+    e->catch_pos = catch_pos;
     return 0;
 }
 
@@ -37885,37 +38013,45 @@ static __exception int compute_stack_size(JSContext *ctx,
                                           JSFunctionDef *fd,
                                           int *pstack_size)
 {
-    StackSizeState s_s, *s = &s_s;
-    int i, diff, n_pop, pos_next, stack_len, pos, op, catch_pos, catch_level;
+    StackSizeState s_s = { 0 }, *s = &s_s;
+    int i, n_pop, pos_next, stack_len, pos, op, catch_pos, catch_level, n_words;
+    int n_joins, ret = -1;
+    const StackSizeEntry *e;
     const JSOpCode *oi;
     const uint8_t *bc_buf;
 
     bc_buf = fd->byte_code.buf;
     s->bc_len = fd->byte_code.size;
     /* bc_len > 0 */
-    s->stack_level_tab = js_malloc(ctx, sizeof(s->stack_level_tab[0]) *
-                                   s->bc_len);
-    if (!s->stack_level_tab)
-        return -1;
-    for(i = 0; i < s->bc_len; i++)
-        s->stack_level_tab[i] = 0xffff;
-    s->pc_stack = NULL;
-    s->catch_pos_tab = js_malloc(ctx, sizeof(s->catch_pos_tab[0]) * s->bc_len);
-    if (!s->catch_pos_tab)
+    s->dense = s->bc_len <= SS_DENSE_MAX_LEN;
+    *pstack_size = 0;
+    if (s->dense) {
+        n_joins = s->bc_len;
+    } else {
+        n_words = (s->bc_len + 63) >> 6;
+        s->join_bits = js_mallocz(ctx, sizeof(s->join_bits[0]) * n_words);
+        s->visited_bits = js_mallocz(ctx, sizeof(s->visited_bits[0]) * n_words);
+        if (!s->join_bits || !s->visited_bits)
+            goto fail;
+        n_joins = ss_find_joins(ctx, s, bc_buf);
+        if (n_joins < 0)
+            goto fail;
+    }
+    s->join_level = js_malloc(ctx, sizeof(s->join_level[0]) * n_joins);
+    s->join_catch = js_malloc(ctx, sizeof(s->join_catch[0]) * n_joins);
+    if (!s->join_level || !s->join_catch)
         goto fail;
+    for (i = 0; i < n_joins; i++)
+        s->join_level[i] = 0xffff;
 
-    s->stack_len_max = 0;
-    s->pc_stack_len = 0;
-    s->pc_stack_size = 0;
-
-    /* breadth-first graph exploration */
     if (ss_check(ctx, s, 0, OP_invalid, 0, -1))
         goto fail;
 
     while (s->pc_stack_len > 0) {
-        pos = s->pc_stack[--s->pc_stack_len];
-        stack_len = s->stack_level_tab[pos];
-        catch_pos = s->catch_pos_tab[pos];
+        e = &s->pc_stack[--s->pc_stack_len];
+        pos = e->pos;
+        stack_len = e->stack_len;
+        catch_pos = e->catch_pos;
         op = bc_buf[pos];
         if (op == 0 || op >= OP_COUNT) {
             JS_ThrowInternalError(ctx, "invalid opcode (op=%d, pc=%d)", op, pos);
@@ -37962,62 +38098,51 @@ static __exception int compute_stack_size(JSContext *ctx,
         case OP_ret:
             goto done_insn;
         case OP_goto:
-            diff = get_u32(bc_buf + pos + 1);
-            pos_next = pos + 1 + diff;
-            break;
         case OP_goto16:
-            diff = (int16_t)get_u16(bc_buf + pos + 1);
-            pos_next = pos + 1 + diff;
-            break;
         case OP_goto8:
-            diff = (int8_t)bc_buf[pos + 1];
-            pos_next = pos + 1 + diff;
+            pos_next = ss_branch_target(bc_buf, pos, op);
             break;
         case OP_if_true8:
         case OP_if_false8:
-            diff = (int8_t)bc_buf[pos + 1];
-            if (ss_check(ctx, s, pos + 1 + diff, op, stack_len, catch_pos))
-                goto fail;
-            break;
         case OP_if_true:
         case OP_if_false:
-            diff = get_u32(bc_buf + pos + 1);
-            if (ss_check(ctx, s, pos + 1 + diff, op, stack_len, catch_pos))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len, catch_pos))
                 goto fail;
             break;
         case OP_gosub:
-            diff = get_u32(bc_buf + pos + 1);
-            if (ss_check(ctx, s, pos + 1 + diff, op, stack_len + 1, catch_pos))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len + 1, catch_pos))
                 goto fail;
             break;
         case OP_with_get_var:
         case OP_with_delete_var:
-            diff = get_u32(bc_buf + pos + 5);
-            if (ss_check(ctx, s, pos + 5 + diff, op, stack_len + 1, catch_pos))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len + 1, catch_pos))
                 goto fail;
             break;
         case OP_with_make_ref:
         case OP_with_get_ref:
         case OP_with_get_ref_undef:
-            diff = get_u32(bc_buf + pos + 5);
-            if (ss_check(ctx, s, pos + 5 + diff, op, stack_len + 2, catch_pos))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len + 2, catch_pos))
                 goto fail;
             break;
         case OP_with_put_var:
-            diff = get_u32(bc_buf + pos + 5);
-            if (ss_check(ctx, s, pos + 5 + diff, op, stack_len - 1, catch_pos))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len - 1, catch_pos))
                 goto fail;
             break;
         case OP_catch:
-            diff = get_u32(bc_buf + pos + 1);
-            if (ss_check(ctx, s, pos + 1 + diff, op, stack_len, catch_pos))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len, catch_pos))
                 goto fail;
             catch_pos = pos;
             break;
         case OP_iterator_get_value_done:
-            diff = get_u32(bc_buf + pos + 1);
-            if (ss_check(ctx, s, pos + 1 + diff, op, stack_len - 2,
-                         catch_pos >= 0 ? s->catch_pos_tab[catch_pos] : -1))
+            if (ss_check(ctx, s, ss_branch_target(bc_buf, pos, op), op,
+                         stack_len - 2,
+                         catch_pos >= 0 ? ss_outer_catch(s, catch_pos) : -1))
                 goto fail;
             break;
         case OP_for_of_start:
@@ -38043,12 +38168,12 @@ static __exception int compute_stack_size(JSContext *ctx,
                the thirst */
             if (catch_pos >= 0) {
                 int level;
-                level = s->stack_level_tab[catch_pos];
+                level = ss_catch_level(s, catch_pos);
                 if (bc_buf[catch_pos] != OP_catch)
                     level++; /* for_of_start, for_wait_of_start */
                 /* catch_level = stack_level before op_catch is executed ? */
                 if (catch_level == level) {
-                    catch_pos = s->catch_pos_tab[catch_pos];
+                    catch_pos = ss_outer_catch(s, catch_pos);
                 }
             }
             break;
@@ -38057,11 +38182,11 @@ static __exception int compute_stack_size(JSContext *ctx,
                 JS_ThrowInternalError(ctx, "nip_catch: no catch op (pc=%d)", pos);
                 goto fail;
             }
-            stack_len = s->stack_level_tab[catch_pos];
+            stack_len = ss_catch_level(s, catch_pos);
             if (bc_buf[catch_pos] != OP_catch)
                 stack_len++; /* for_of_start, for_wait_of_start */
             stack_len++; /* no stack overflow is possible by construction */
-            catch_pos = s->catch_pos_tab[catch_pos];
+            catch_pos = ss_outer_catch(s, catch_pos);
             break;
         default:
             break;
@@ -38070,17 +38195,16 @@ static __exception int compute_stack_size(JSContext *ctx,
             goto fail;
     done_insn: ;
     }
-    js_free(ctx, s->pc_stack);
-    js_free(ctx, s->catch_pos_tab);
-    js_free(ctx, s->stack_level_tab);
     *pstack_size = s->stack_len_max;
-    return 0;
+    ret = 0;
  fail:
     js_free(ctx, s->pc_stack);
-    js_free(ctx, s->catch_pos_tab);
-    js_free(ctx, s->stack_level_tab);
-    *pstack_size = 0;
-    return -1;
+    js_free(ctx, s->join_catch);
+    js_free(ctx, s->join_level);
+    js_free(ctx, s->join_rank);
+    js_free(ctx, s->visited_bits);
+    js_free(ctx, s->join_bits);
+    return ret;
 }
 
 static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)

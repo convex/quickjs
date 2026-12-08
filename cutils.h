@@ -299,6 +299,15 @@ static inline int ctz64(uint64_t a)
 #endif
 }
 
+static inline int popcount64(uint64_t a)
+{
+#if defined(_MSC_VER) && !defined(__clang__)
+    return (int)__popcnt64(a);
+#else
+    return __builtin_popcountll(a);
+#endif
+}
+
 static inline uint64_t get_u64(const uint8_t *tab)
 {
     uint64_t v;
