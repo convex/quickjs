@@ -1468,13 +1468,8 @@ static void large_allocation_accounting(void)
     JS_FreeRuntime(rt);
 }
 
-// A function made of one large literal has few branches, so computing
-// its stack size needs much less memory than its bytecode. Compiling it
-// under a limit 3x the bytecode above what the compiled function keeps
-// fails if that memory grows with the bytecode's length, as two tables
-// of 2 and 4 bytes per bytecode byte did.
 static int compile_large_literal(const char *src, size_t len, size_t extra,
-                                 int64_t *kept, int64_t *code_size)
+                                int64_t *kept, int64_t *code_size)
 {
     JSMemoryUsage stats;
     JSRuntime *rt;
@@ -1521,8 +1516,9 @@ static void large_literal_stack_size_memory(void)
 
     assert(compile_large_literal(src, p - src, 0, &kept, &code_size));
     assert(code_size > count);
+    // Allow 3x the bytecode size for compilation scratch space.
     assert(compile_large_literal(src, p - src, kept + 3 * code_size,
-                                 NULL, NULL));
+                                NULL, NULL));
     free(src);
 }
 

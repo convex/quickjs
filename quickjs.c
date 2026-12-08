@@ -37829,15 +37829,10 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
 
 /* compute the maximum stack size needed by the function */
 
-/* Only branch targets can be reached along more than one path, so they
-   are the only positions whose stack level and catch position are kept
-   for later visits to check against. The ops a catch position names are
-   kept too, since later ops read their state. Everything else gets one
-   bit, which keeps the memory this needs well below the size of the
-   bytecode: a function made of one large literal has few branches.
-   Functions with at most SS_DENSE_MAX_LEN bytes of bytecode treat every
-   position as a join instead, which skips finding them, for 6 bytes per
-   bytecode byte. */
+/* Large functions keep stack levels and catch positions at branch targets
+   and at OP_catch, OP_for_of_start, and OP_for_await_of_start, whose state
+   later ops read. Other positions need only a visited bit.
+   Small functions use per-byte tables to avoid scanning for joins. */
 
 #define SS_DENSE_MAX_LEN (64 * 1024)
 
@@ -37850,11 +37845,10 @@ typedef struct StackSizeEntry {
 typedef struct StackSizeState {
     int bc_len;
     int stack_len_max;
-    /* every position is a join, indexed by its position */
+    /* dense tables use bytecode positions as indices */
     bool dense;
-    /* one bit per bytecode byte, set where control flow can join */
+    /* branch targets and catch ops, indexed by bytecode position */
     uint64_t *join_bits;
-    /* one bit per bytecode byte, set once any other position is explored */
     uint64_t *visited_bits;
     /* per 64-bit word of join_bits, the number of joins before it */
     int *join_rank;
@@ -37877,8 +37871,6 @@ static inline void ss_set_bit(uint64_t *bits, int pos)
     bits[pos >> 6] |= (uint64_t)1 << (pos & 63);
 }
 
-/* The position the op at 'pos' can branch to besides its next op, or -1
-   if it has no such target. */
 static int ss_branch_target(const uint8_t *bc_buf, int pos, int op)
 {
     switch(op) {
@@ -37907,7 +37899,6 @@ static int ss_branch_target(const uint8_t *bc_buf, int pos, int op)
     }
 }
 
-/* Index of the join position 'pos' in join_level and join_catch. */
 static inline int ss_join_index(const StackSizeState *s, int pos)
 {
     uint64_t below = ((uint64_t)1 << (pos & 63)) - 1;
@@ -37917,11 +37908,11 @@ static inline int ss_join_index(const StackSizeState *s, int pos)
     return s->join_rank[pos >> 6] + popcount64(s->join_bits[pos >> 6] & below);
 }
 
-/* Mark the join positions. The bytecode is a contiguous sequence of ops,
-   as JS_WriteFunctionBytecode also relies on. An op that cannot be
-   decoded ends the scan: the exploration reports it if it is reachable. */
+/* Bytecode is contiguous, as JS_WriteFunctionBytecode also requires.
+   Exploration reports invalid ops if they are reachable.
+   Returns the number of joins, or -1 on allocation failure. */
 static __exception int ss_find_joins(JSContext *ctx, StackSizeState *s,
-                                     const uint8_t *bc_buf)
+                                    const uint8_t *bc_buf)
 {
     int pos, op, size, target, i, n_words, k;
 
@@ -37950,23 +37941,14 @@ static __exception int ss_find_joins(JSContext *ctx, StackSizeState *s,
         s->join_rank[i] = k;
         k += popcount64(s->join_bits[i]);
     }
-    s->join_level = js_malloc(ctx, sizeof(s->join_level[0]) * k);
-    s->join_catch = js_malloc(ctx, sizeof(s->join_catch[0]) * k);
-    if (!s->join_level || !s->join_catch)
-        return -1;
-    for (i = 0; i < k; i++)
-        s->join_level[i] = 0xffff;
-    return 0;
+    return k;
 }
 
-/* The stack level an explored catch position (an OP_catch,
-   OP_for_of_start or OP_for_await_of_start) was reached with. */
 static inline int ss_catch_level(const StackSizeState *s, int catch_pos)
 {
     return s->join_level[ss_join_index(s, catch_pos)];
 }
 
-/* The catch position in effect at an explored catch position. */
 static inline int ss_outer_catch(const StackSizeState *s, int catch_pos)
 {
     return s->join_catch[ss_join_index(s, catch_pos)];
@@ -37993,7 +37975,6 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
     if (s->dense || ss_test_bit(s->join_bits, pos)) {
         k = ss_join_index(s, pos);
         if (s->join_level[k] != 0xffff) {
-            /* already explored: check that the stack size is consistent */
             if (s->join_level[k] != stack_len) {
                 JS_ThrowInternalError(ctx, "inconsistent stack size: %d %d (pc=%d)",
                                       s->join_level[k], stack_len, pos);
@@ -38009,9 +37990,8 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
         s->join_level[k] = stack_len;
         s->join_catch[k] = catch_pos;
     } else {
-        /* only the op before it falls through to a position that is not a
-           join, so reaching it twice means the scan and the exploration
-           decoded the bytecode differently */
+        /* A second visit here means the scan and exploration decoded
+           the bytecode differently: only the preceding op falls through. */
         if (ss_test_bit(s->visited_bits, pos)) {
             JS_ThrowInternalError(ctx, "unexpected branch target (op=%d, pc=%d)", op, pos);
             return -1;
@@ -38019,7 +37999,6 @@ static __exception int ss_check(JSContext *ctx, StackSizeState *s,
         ss_set_bit(s->visited_bits, pos);
     }
 
-    /* queue the new PC to explore */
     if (js_resize_array(ctx, (void **)&s->pc_stack, sizeof(s->pc_stack[0]),
                         &s->pc_stack_size, s->pc_stack_len + 1))
         return -1;
@@ -38034,8 +38013,9 @@ static __exception int compute_stack_size(JSContext *ctx,
                                           JSFunctionDef *fd,
                                           int *pstack_size)
 {
-    StackSizeState s_s, *s = &s_s;
+    StackSizeState s_s = { 0 }, *s = &s_s;
     int i, n_pop, pos_next, stack_len, pos, op, catch_pos, catch_level, n_words;
+    int n_joins, ret = -1;
     const StackSizeEntry *e;
     const JSOpCode *oi;
     const uint8_t *bc_buf;
@@ -38044,34 +38024,26 @@ static __exception int compute_stack_size(JSContext *ctx,
     s->bc_len = fd->byte_code.size;
     /* bc_len > 0 */
     s->dense = s->bc_len <= SS_DENSE_MAX_LEN;
-    s->join_bits = NULL;
-    s->visited_bits = NULL;
-    s->join_rank = NULL;
-    s->join_level = NULL;
-    s->join_catch = NULL;
-    s->pc_stack = NULL;
+    *pstack_size = 0;
     if (s->dense) {
-        s->join_level = js_malloc(ctx, sizeof(s->join_level[0]) * s->bc_len);
-        s->join_catch = js_malloc(ctx, sizeof(s->join_catch[0]) * s->bc_len);
-        if (!s->join_level || !s->join_catch)
-            goto fail;
-        for (i = 0; i < s->bc_len; i++)
-            s->join_level[i] = 0xffff;
+        n_joins = s->bc_len;
     } else {
         n_words = (s->bc_len + 63) >> 6;
         s->join_bits = js_mallocz(ctx, sizeof(s->join_bits[0]) * n_words);
         s->visited_bits = js_mallocz(ctx, sizeof(s->visited_bits[0]) * n_words);
         if (!s->join_bits || !s->visited_bits)
             goto fail;
-        if (ss_find_joins(ctx, s, bc_buf))
+        n_joins = ss_find_joins(ctx, s, bc_buf);
+        if (n_joins < 0)
             goto fail;
     }
+    s->join_level = js_malloc(ctx, sizeof(s->join_level[0]) * n_joins);
+    s->join_catch = js_malloc(ctx, sizeof(s->join_catch[0]) * n_joins);
+    if (!s->join_level || !s->join_catch)
+        goto fail;
+    for (i = 0; i < n_joins; i++)
+        s->join_level[i] = 0xffff;
 
-    s->stack_len_max = 0;
-    s->pc_stack_len = 0;
-    s->pc_stack_size = 0;
-
-    /* breadth-first graph exploration */
     if (ss_check(ctx, s, 0, OP_invalid, 0, -1))
         goto fail;
 
@@ -38224,22 +38196,15 @@ static __exception int compute_stack_size(JSContext *ctx,
     done_insn: ;
     }
     *pstack_size = s->stack_len_max;
-    js_free(ctx, s->pc_stack);
-    js_free(ctx, s->join_catch);
-    js_free(ctx, s->join_level);
-    js_free(ctx, s->join_rank);
-    js_free(ctx, s->visited_bits);
-    js_free(ctx, s->join_bits);
-    return 0;
+    ret = 0;
  fail:
-    *pstack_size = 0;
     js_free(ctx, s->pc_stack);
     js_free(ctx, s->join_catch);
     js_free(ctx, s->join_level);
     js_free(ctx, s->join_rank);
     js_free(ctx, s->visited_bits);
     js_free(ctx, s->join_bits);
-    return -1;
+    return ret;
 }
 
 static int add_module_variables(JSContext *ctx, JSFunctionDef *fd)
