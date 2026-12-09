@@ -347,6 +347,12 @@ typedef struct JSClass {
 struct JSRuntime {
     JSMallocFunctions mf;
     JSMallocState malloc_state;
+    /* NULL means source buffers use js_malloc_rt and js_free_rt */
+    void *(*source_buf_alloc)(void *opaque, size_t size);
+    void (*source_buf_free)(void *opaque, void *ptr);
+    void *source_buf_opaque;
+    /* live source buffers, which pin the allocator that made them */
+    int64_t source_buf_count;
     JSArenaState arena_state;
     const char *rt_info;
 
@@ -895,9 +901,21 @@ static JSSourceBuf *js_new_source_buf(JSContext *ctx, const void *data,
 {
     JSSourceBuf *sb;
 
-    sb = js_malloc(ctx, sizeof(*sb) + len + 1);
-    if (!sb)
-        return NULL;
+    JSRuntime *rt = ctx->rt;
+    size_t size = sizeof(*sb) + len + 1;
+
+    if (rt->source_buf_alloc) {
+        sb = rt->source_buf_alloc(rt->source_buf_opaque, size);
+        if (!sb) {
+            JS_ThrowOutOfMemory(ctx);
+            return NULL;
+        }
+    } else {
+        sb = js_malloc(ctx, size);
+        if (!sb)
+            return NULL;
+    }
+    rt->source_buf_count++;
     sb->ref_count = 1;
     sb->len = len;
     memcpy(sb->data, data, len);
@@ -913,8 +931,13 @@ static inline JSSourceBuf *js_dup_source_buf(JSSourceBuf *sb)
 
 static void js_free_source_buf(JSRuntime *rt, JSSourceBuf *sb)
 {
-    if (sb && --sb->ref_count == 0)
-        js_free_rt(rt, sb);
+    if (sb && --sb->ref_count == 0) {
+        rt->source_buf_count--;
+        if (rt->source_buf_free)
+            rt->source_buf_free(rt->source_buf_opaque, sb);
+        else
+            js_free_rt(rt, sb);
+    }
 }
 
 typedef struct JSFunctionBytecode {
@@ -2581,6 +2604,19 @@ JSRuntime *JS_NewRuntime2(const JSMallocFunctions *mf, void *opaque)
         .malloc_opaque = opaque,
     };
     return JS_NewRuntime3(&options);
+}
+
+int JS_SetSourceBufAllocator(JSRuntime *rt,
+                             void *(*alloc_func)(void *opaque, size_t size),
+                             void (*free_func)(void *opaque, void *ptr),
+                             void *opaque)
+{
+    if (!alloc_func != !free_func || rt->source_buf_count != 0)
+        return -1;
+    rt->source_buf_alloc = alloc_func;
+    rt->source_buf_free = free_func;
+    rt->source_buf_opaque = opaque;
+    return 0;
 }
 
 void JS_SetMemoryLimit(JSRuntime *rt, size_t limit)
