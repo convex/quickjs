@@ -3699,8 +3699,131 @@ static void continuation_preserved_embedder_data(void)
     assert(cped_finalized == 5);
 }
 
+typedef struct {
+    size_t live_bytes;
+    int live_count;
+    int total_count;
+    bool fail;
+} SourceBufAllocState;
+
+static void *source_buf_alloc(void *opaque, size_t size)
+{
+    SourceBufAllocState *st = opaque;
+    size_t *p;
+
+    if (st->fail)
+        return NULL;
+    // A size header lets source_buf_free account for what it frees.
+    p = malloc(sizeof(*p) + size);
+    if (!p)
+        return NULL;
+    *p = size;
+    st->live_bytes += size;
+    st->live_count++;
+    st->total_count++;
+    return p + 1;
+}
+
+static void source_buf_free(void *opaque, void *ptr)
+{
+    SourceBufAllocState *st = opaque;
+    size_t *p = (size_t *)ptr - 1;
+
+    st->live_bytes -= *p;
+    st->live_count--;
+    free(p);
+}
+
+// Function source compiled from text or read from bytecode goes through the
+// embedder's source buffer allocator, outside the memory limit.
+static void source_buf_allocator(void)
+{
+    static const char prefix[] = "function f() { /*";
+    static const char suffix[] = "*/ return 42; }";
+    const size_t comment_len = 1024 * 1024;
+    SourceBufAllocState st = {0};
+    JSMemoryUsage stats;
+    JSRuntime *rt;
+    JSContext *ctx;
+    JSValue obj, val, exc;
+    char *code;
+    const char *str;
+    uint8_t *buf;
+    size_t code_len, len;
+
+    code_len = strlen(prefix) + comment_len + strlen(suffix);
+    code = malloc(code_len + 1);
+    assert(code);
+    memcpy(code, prefix, strlen(prefix));
+    memset(code + strlen(prefix), 'x', comment_len);
+    memcpy(code + strlen(prefix) + comment_len, suffix, strlen(suffix) + 1);
+
+    rt = new_runtime();
+    assert(JS_SetSourceBufAllocator(rt, source_buf_alloc, NULL, &st) == -1);
+    assert(JS_SetSourceBufAllocator(rt, source_buf_alloc, source_buf_free, &st) == 0);
+    ctx = JS_NewContext(rt);
+    JS_ComputeMemoryUsage(rt, &stats);
+    // Less than the function's source, which would not fit if it were counted.
+    JS_SetMemoryLimit(rt, (size_t)stats.malloc_size + comment_len / 4);
+
+    obj = JS_Eval(ctx, code, code_len, "<input>",
+                  JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_COMPILE_ONLY);
+    assert(!JS_IsException(obj));
+    assert(st.live_count == 1);
+    assert(st.live_bytes > comment_len);
+    assert(JS_SetSourceBufAllocator(rt, NULL, NULL, NULL) == -1);
+    JS_ComputeMemoryUsage(rt, &stats);
+    assert(stats.js_func_size > (int64_t)comment_len);
+    assert(stats.malloc_size < stats.malloc_limit);
+
+    // Neither serialized bytecode nor toString's result is a source buffer.
+    JS_SetMemoryLimit(rt, 0);
+    buf = JS_WriteObject(ctx, &len, obj, JS_WRITE_OBJ_BYTECODE);
+    assert(buf);
+    JS_FreeValue(ctx, obj);
+    JS_RunGC(rt);
+    assert(st.live_count == 0);
+    obj = JS_ReadObject(ctx, buf, len, JS_READ_OBJ_BYTECODE);
+    js_free(ctx, buf);
+    assert(!JS_IsException(obj));
+    assert(st.live_count == 1);
+    assert(st.total_count == 2);
+    val = JS_EvalFunction(ctx, obj);
+    assert(!JS_IsException(val));
+    JS_FreeValue(ctx, val);
+    val = eval(ctx, "f.toString()");
+    str = JS_ToCStringLen(ctx, &len, val);
+    assert(str);
+    assert(len == code_len);
+    assert(!memcmp(str, code, len));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, val);
+    JS_FreeContext(ctx);
+    JS_RunGC(rt);
+    assert(st.live_count == 0);
+    assert(st.live_bytes == 0);
+
+    // A failed allocation throws out of memory.
+    ctx = JS_NewContext(rt);
+    st.fail = true;
+    val = JS_Eval(ctx, code, code_len, "<input>", JS_EVAL_TYPE_GLOBAL);
+    assert(JS_IsException(val));
+    exc = JS_GetException(ctx);
+    str = JS_ToCString(ctx, exc);
+    assert(str);
+    assert(strstr(str, "out of memory"));
+    JS_FreeCString(ctx, str);
+    JS_FreeValue(ctx, exc);
+    assert(st.live_count == 0);
+
+    JS_FreeContext(ctx);
+    JS_FreeRuntime(rt);
+    free(code);
+}
+
 int main(void)
 {
+    source_buf_allocator();
     continuation_preserved_embedder_data();
     cfunctions();
     sync_call();

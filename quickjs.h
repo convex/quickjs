@@ -529,6 +529,18 @@ JS_EXTERN JSRuntime *JS_NewRuntime(void);
 JS_EXTERN void JS_SetRuntimeInfo(JSRuntime *rt, const char *info);
 /* use 0 to disable memory limit */
 JS_EXTERN void JS_SetMemoryLimit(JSRuntime *rt, size_t limit);
+// Allocates the buffers that hold function source text, which
+// Function.prototype.toString returns, outside the runtime's malloc functions.
+// Those buffers then do not count toward JS_SetMemoryLimit or the malloc
+// fields of JS_ComputeMemoryUsage; js_func_size still includes them. Pass NULL
+// for both functions to use the runtime's malloc functions, the default. A
+// NULL from alloc_func throws out of memory. Returns -1 and changes nothing if
+// only one function is NULL or while any source buffer is live, since each
+// buffer is freed by the allocator that made it.
+JS_EXTERN int JS_SetSourceBufAllocator(JSRuntime *rt,
+                                       void *(*alloc_func)(void *opaque, size_t size),
+                                       void (*free_func)(void *opaque, void *ptr),
+                                       void *opaque);
 JS_EXTERN void JS_SetDumpFlags(JSRuntime *rt, uint64_t flags);
 JS_EXTERN uint64_t JS_GetDumpFlags(JSRuntime *rt);
 JS_EXTERN size_t JS_GetGCThreshold(JSRuntime *rt);
