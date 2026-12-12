@@ -25,6 +25,38 @@
 #ifndef CUTILS_H
 #define CUTILS_H
 
+/* Safe C (-fsafe-c) trusts this header's code; its bounds annotations come
+   from safec.h there and mean nothing elsewhere. */
+#ifdef __SAFE_C__
+#pragma clang safe_c legacy
+#endif
+#ifndef __counted_by_or_null
+#define __counted_by(n)
+#define __counted_by_or_null(n)
+#define __sized_by(n)
+#define __sized_by_or_null(n)
+#define __ended_by(p)
+#define __single
+#define __indexable
+#define __bidi_indexable
+#define __unsafe_indexable
+#define __null_terminated
+#define __unsafe_forge_single(T, P) ((T)(P))
+#define __unsafe_forge_bidi_indexable(T, P, S) ((T)(P))
+#define __unsafe_forge_null_terminated(T, P) ((T)(P))
+#define __null_terminated_to_indexable(P) (P)
+#endif
+#ifndef __unsafe
+#define __unsafe
+#endif
+#ifndef _Noescape
+#define _Noescape
+#endif
+#if !defined(__clang__) && !defined(_Nullable)
+#define _Nullable
+#define _Nonnull
+#endif
+
 #include <assert.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -299,14 +331,14 @@ static inline int ctz64(uint64_t a)
 #endif
 }
 
-static inline uint64_t get_u64(const uint8_t *tab)
+static inline uint64_t get_u64(const uint8_t *__sized_by(8) tab)
 {
     uint64_t v;
     memcpy(&v, tab, sizeof(v));
     return v;
 }
 
-static inline int64_t get_i64(const uint8_t *tab)
+static inline int64_t get_i64(const uint8_t *__sized_by(8) tab)
 {
     int64_t v;
     memcpy(&v, tab, sizeof(v));
@@ -318,14 +350,14 @@ static inline void put_u64(uint8_t *tab, uint64_t val)
     memcpy(tab, &val, sizeof(val));
 }
 
-static inline uint32_t get_u32(const uint8_t *tab)
+static inline uint32_t get_u32(const uint8_t *__sized_by(4) tab)
 {
     uint32_t v;
     memcpy(&v, tab, sizeof(v));
     return v;
 }
 
-static inline int32_t get_i32(const uint8_t *tab)
+static inline int32_t get_i32(const uint8_t *__sized_by(4) tab)
 {
     int32_t v;
     memcpy(&v, tab, sizeof(v));
@@ -337,14 +369,14 @@ static inline void put_u32(uint8_t *tab, uint32_t val)
     memcpy(tab, &val, sizeof(val));
 }
 
-static inline uint32_t get_u16(const uint8_t *tab)
+static inline uint32_t get_u16(const uint8_t *__sized_by(2) tab)
 {
     uint16_t v;
     memcpy(&v, tab, sizeof(v));
     return v;
 }
 
-static inline int32_t get_i16(const uint8_t *tab)
+static inline int32_t get_i16(const uint8_t *__sized_by(2) tab)
 {
     int16_t v;
     memcpy(&v, tab, sizeof(v));
@@ -356,12 +388,12 @@ static inline void put_u16(uint8_t *tab, uint16_t val)
     memcpy(tab, &val, sizeof(val));
 }
 
-static inline uint32_t get_u8(const uint8_t *tab)
+static inline uint32_t get_u8(const uint8_t *__sized_by(1) tab)
 {
     return *tab;
 }
 
-static inline int32_t get_i8(const uint8_t *tab)
+static inline int32_t get_i8(const uint8_t *__sized_by(1) tab)
 {
     return (int8_t)*tab;
 }
@@ -718,7 +750,7 @@ static inline int isfp16zero(uint16_t v) {
 typedef void *DynBufReallocFunc(void *opaque, void *ptr, size_t size);
 
 typedef struct DynBuf {
-    uint8_t *buf;
+    uint8_t *__sized_by_or_null(allocated_size) buf;
     size_t size;
     size_t allocated_size;
     bool error; /* true if a memory allocation error occurred */
@@ -1041,7 +1073,7 @@ static inline void dbuf_init(DynBuf *s)
 static inline int dbuf_claim(DynBuf *s, size_t len)
 {
     size_t new_size, size, new_allocated_size;
-    uint8_t *new_buf;
+    uint8_t *__bidi_indexable new_buf;
     new_size = s->size + len;
     if (new_size < len)
         return -1; /* overflow */
@@ -1058,7 +1090,9 @@ static inline int dbuf_claim(DynBuf *s, size_t len)
             new_allocated_size = new_size;
         else
             new_allocated_size = size;
-        new_buf = s->realloc_func(s->opaque, s->buf, new_allocated_size);
+        new_buf = __unsafe_forge_bidi_indexable(uint8_t *,
+            s->realloc_func(s->opaque, s->buf, new_allocated_size),
+            new_allocated_size);
         if (!new_buf) {
             s->error = true;
             return -1;

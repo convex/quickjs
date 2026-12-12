@@ -244,6 +244,44 @@ typedef struct JSStringRope JSStringRope;
 #define JS_VALUE_GET_STRING(v) ((JSString *)JS_VALUE_GET_PTR(v))
 #define JS_VALUE_GET_STRING_ROPE(v) ((JSStringRope *)JS_VALUE_GET_PTR(v))
 
+#ifdef __SAFE_C__
+/* Safe C: a JSValue's payload is read through these, which check its tag. */
+static inline JSObject *js_value_get_obj(JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT)
+        abort();
+    return JS_VALUE_GET_PTR(v);
+}
+static inline JSString *js_value_get_string(JSValueConst v)
+{
+    if (JS_VALUE_GET_TAG(v) != JS_TAG_STRING)
+        abort();
+    return JS_VALUE_GET_PTR(v);
+}
+#undef JS_VALUE_GET_OBJ
+#undef JS_VALUE_GET_STRING
+#define JS_VALUE_GET_OBJ(v) js_value_get_obj(v)
+#define JS_VALUE_GET_STRING(v) js_value_get_string(v)
+
+/* Safe C: a list_head is embedded in the struct it links (list.h) */
+#undef list_entry
+#define list_entry(el, type, member) ({                                       \
+    type *__single entry_;                                                    \
+    __unsafe {                                                                \
+        entry_ = __unsafe_forge_single(type *, (uint8_t *__unsafe_indexable)(el) \
+                                       - offsetof(type, member));             \
+    }                                                                         \
+    entry_;                                                                   \
+})
+
+/* Safe C: the size of what the allocators return */
+void js_free(JSContext *ctx, void *ptr);
+void *js_malloc(JSContext *ctx, size_t size) __attribute__((alloc_size(2), malloc(js_free, 2)));
+void *js_mallocz(JSContext *ctx, size_t size) __attribute__((alloc_size(2), malloc(js_free, 2)));
+void *js_realloc(JSContext *ctx, void *ptr, size_t size) __attribute__((alloc_size(3)));
+void *js_realloc_rt(JSRuntime *rt, void *ptr, size_t size) __attribute__((alloc_size(3)));
+#endif
+
 typedef enum {
     JS_GC_PHASE_NONE,
     JS_GC_PHASE_DECREF,
@@ -757,7 +795,7 @@ static inline void *strv(JSString *p)
         return (void *)&p[1];
     case JS_STRING_KIND_SLICE:
         slice = (void *)&p[1];
-        return (char *)&slice->parent[1] + slice->start;
+        return __unsafe_forge_single(void *, (char *__unsafe_indexable)slice->parent + sizeof(JSString) + slice->start);
     case JS_STRING_KIND_INDIRECT:
         indirect = (void *)&p[1];
         return *indirect;
@@ -915,7 +953,7 @@ typedef struct JSFunctionBytecode {
     uint8_t arguments_allowed : 1;
     uint8_t backtrace_barrier : 1; /* stop backtrace on this function */
     /* XXX: 5 bits available */
-    uint8_t *byte_code_buf; /* (self pointer) */
+    uint8_t *__counted_by_or_null(byte_code_len) byte_code_buf; /* (self pointer) */
     int byte_code_len;
     JSAtom func_name;
     /* name inferred by the parser from the assignment target of an
@@ -923,8 +961,8 @@ typedef struct JSFunctionBytecode {
        Only used to label frames in stack traces, never exposed to JS
        (the `name` property of such a function must stay "") */
     JSAtom inferred_name;
-    JSVarDef *vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
-    JSClosureVar *closure_var; /* list of variables in the closure (self pointer) */
+    JSVarDef *__counted_by_or_null(arg_count + var_count) vardefs; /* arguments + local variables (arg_count + var_count) (self pointer) */
+    JSClosureVar *__counted_by_or_null(closure_var_count) closure_var; /* list of variables in the closure (self pointer) */
     uint16_t arg_count;
     uint16_t var_count;
     uint16_t defined_arg_count; /* for length function property */
@@ -933,7 +971,7 @@ typedef struct JSFunctionBytecode {
     uint16_t closure_var_count;
     int cpool_count;
     JSContext *realm; /* function realm */
-    JSValue *cpool; /* constant pool (self pointer) */
+    JSValue *__counted_by_or_null(cpool_count) cpool; /* constant pool (self pointer) */
     JSAtom filename;
     int line_num;
     int col_num;
@@ -1045,7 +1083,7 @@ typedef enum JSExportTypeEnum {
 } JSExportTypeEnum;
 
 typedef struct JSExportEntry {
-    union {
+    struct { /* not a union, for Safe C: one member holds a pointer */
         struct {
             int var_idx; /* closure variable index */
             JSVarRef *var_ref; /* if != NULL, reference to the variable */
@@ -1081,19 +1119,19 @@ struct JSModuleDef {
     JSAtom module_name;
     struct list_head link;
 
-    JSReqModuleEntry *req_module_entries;
+    JSReqModuleEntry *__counted_by_or_null(req_module_entries_size) req_module_entries;
     int req_module_entries_count;
     int req_module_entries_size;
 
-    JSExportEntry *export_entries;
+    JSExportEntry *__counted_by_or_null(export_entries_size) export_entries;
     int export_entries_count;
     int export_entries_size;
 
-    JSStarExportEntry *star_export_entries;
+    JSStarExportEntry *__counted_by_or_null(star_export_entries_size) star_export_entries;
     int star_export_entries_count;
     int star_export_entries_size;
 
-    JSImportEntry *import_entries;
+    JSImportEntry *__counted_by_or_null(import_entries_size) import_entries;
     int import_entries_count;
     int import_entries_size;
 
@@ -1930,11 +1968,12 @@ typedef struct JSFunctionDef {
     JSAtom func_name; /* JS_ATOM_NULL if no name */
     JSAtom inferred_name; /* see JSFunctionBytecode.inferred_name */
 
-    JSVarDef *vars;
-    uint32_t *vars_htab; // indexes into vars[]
+    JSVarDef *__counted_by_or_null(var_size) vars;
+    uint32_t *__counted_by_or_null(vars_htab_size) vars_htab; // indexes into vars[]
+    uint32_t vars_htab_size;
     int var_size; /* allocated size for vars[] */
     int var_count;
-    JSVarDef *args;
+    JSVarDef *__counted_by_or_null(arg_size) args;
     int arg_size; /* allocated size for args[] */
     int arg_count; /* number of arguments */
     int defined_arg_count;
@@ -1956,44 +1995,44 @@ typedef struct JSFunctionDef {
     int scope_first;    /* index into vd->vars of first lexically scoped variable */
     int scope_size;     /* allocated size of fd->scopes array */
     int scope_count;    /* number of entries used in the fd->scopes array */
-    JSVarScope *scopes;
+    JSVarScope *__counted_by(scope_size) scopes;
     JSVarScope def_scope_array[4];
     int body_scope; /* scope of the body of the function or eval */
 
     int global_var_count;
     int global_var_size;
-    JSGlobalVar *global_vars;
-    uint32_t *global_var_htab; // indexes into global_vars[], see find_global_var()
+    JSGlobalVar *__counted_by_or_null(global_var_size) global_vars;
+    uint32_t *__counted_by_or_null(global_var_htab_mask + 1) global_var_htab; // indexes into global_vars[], see find_global_var()
     uint32_t global_var_htab_mask;
     int global_var_htab_count; // global_vars[] entries in the table
 
     DynBuf byte_code;
     int last_opcode_pos; /* -1 if no last opcode */
 
-    LabelSlot *label_slots;
+    LabelSlot *__counted_by_or_null(label_size) label_slots;
     int label_size; /* allocated size for label_slots[] */
     int label_count;
     BlockEnv *top_break; /* break/continue label stack */
 
     /* constant pool (strings, functions, numbers) */
-    JSValue *cpool;
+    JSValue *__counted_by_or_null(cpool_size) cpool;
     int cpool_count;
     int cpool_size;
 
     /* list of variables in the closure */
     int closure_var_count;
     int closure_var_size;
-    JSClosureVar *closure_var;
-    uint32_t *closure_var_htab; // indexes into closure_var[], see find_closure_var_start()
+    JSClosureVar *__counted_by_or_null(closure_var_size) closure_var;
+    uint32_t *__counted_by_or_null(closure_var_htab_mask + 1) closure_var_htab; // indexes into closure_var[], see find_closure_var_start()
     uint32_t closure_var_htab_mask;
     int closure_var_htab_count; // closure_var_count when the table was built
     int closure_var_scope_obj; // first scope object, or closure_var_htab_count
 
-    JumpSlot *jump_slots;
+    JumpSlot *__counted_by_or_null(jump_size) jump_slots;
     int jump_size;
     int jump_count;
 
-    SourceLocSlot *source_loc_slots;
+    SourceLocSlot *__counted_by_or_null(source_loc_size) source_loc_slots;
     int source_loc_size;
     int source_loc_count;
     int line_number_last;
@@ -2020,7 +2059,9 @@ typedef struct JSToken {
     int col_num;    /* column number of token start */
     const uint8_t *ptr;
     const uint8_t *line_start; /* first character of the line of token start */
-    union {
+    /* A struct, not a union: Safe C cannot tell which member is live, and
+       reading the wrong one could reinterpret an atom as a pointer. */
+    struct {
         struct {
             JSValue str;
             int sep;
@@ -2069,12 +2110,12 @@ typedef struct JSParseState {
     bool is_module; /* parsing a module */
     bool allow_html_comments;
     /* see js_parse_skip_parens_token() */
-    struct JSSkipEntry *skip_tab;
+    struct JSSkipEntry *__counted_by_or_null(skip_size) skip_tab;
     int skip_count;
     int skip_size;
     int skip_idx;
     int skip_mode;
-    JSSourceRange *func_sources;
+    JSSourceRange *__counted_by_or_null(func_source_size) func_sources;
     int func_source_count;
     int func_source_size;
 } JSParseState;
@@ -2196,6 +2237,6 @@ QJS_INTERNAL void string_buffer_free(StringBuffer *s);
 QJS_INTERNAL int string_buffer_init(JSContext *ctx, StringBuffer *s, int size);
 QJS_INTERNAL int string_buffer_putc(StringBuffer *s, uint32_t c);
 QJS_INTERNAL int string_buffer_putc8(StringBuffer *s, uint32_t c);
-QJS_INTERNAL int string_buffer_write8(StringBuffer *s, const uint8_t *p, int len);
+QJS_INTERNAL int string_buffer_write8(StringBuffer *s, const uint8_t *__counted_by(len) p, int len);
 
 #endif /* QUICKJS_INTERNAL_H */

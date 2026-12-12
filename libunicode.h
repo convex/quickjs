@@ -51,7 +51,7 @@ bool lre_is_case_ignorable(uint32_t c);
 typedef struct {
     int len; /* in points, always even */
     int size;
-    uint32_t *points; /* points sorted by increasing value */
+    uint32_t *__counted_by_or_null(size) points; /* points sorted by increasing value */
     void *mem_opaque;
     void *(*realloc_func)(void *opaque, void *ptr, size_t size);
 } CharRange;
