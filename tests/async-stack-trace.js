@@ -62,6 +62,12 @@ async function caught(f) {
     const e2 = await caught(settled);
     assert(names(e2).join(),
            "boom,async Promise.allSettled (index 0),async settled,async caught,async <anonymous>");
+
+    async function any() { await Promise.any([Promise.reject(0), boom()]); }
+    const e3 = await caught(any);
+    assert(e3 instanceof AggregateError);
+    assert(names(e3.errors[1]).join(),
+           "boom,async Promise.any (index 1),async any,async caught,async <anonymous>");
 }
 
 /* Promise.race() forwards the promise directly: no frame of its own, but the
