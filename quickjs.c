@@ -375,6 +375,9 @@ struct JSRuntime {
     bool in_out_of_memory;
     /* true if inside build_backtrace, to avoid recursing */
     bool in_build_stack_trace;
+    /* true if stack traces are extended with the async call chain
+       reconstructed from the promise graph */
+    bool async_stack_traces;
     /* true if inside JS_FreeRuntime */
     bool in_free;
 
@@ -1229,6 +1232,14 @@ typedef struct JSCallSiteData {
     JSValue func_name;
     bool native;
     bool constructor;
+    /* true for a frame reconstructed from the promise graph, i.e. an async
+       function or async generator that is suspended on an await */
+    bool async;
+    /* true for the synthetic frame of a Promise.all()/allSettled()/any() call
+       that the async call chain passes through; promise_index is then the
+       index of the element the chain came from, -1 otherwise */
+    bool promise_all;
+    int promise_index;
     int line_num;
     int col_num;
 } JSCallSiteData;
@@ -1609,6 +1620,14 @@ static JSValue JS_NewObjectProtoList(JSContext *ctx, JSValueConst proto,
 static void js_set_uncatchable_error(JSValueConst val, bool flag);
 
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
+static void backtrace_add_frame(JSContext *ctx, DynBuf *dbuf,
+                                JSCallSiteData *csd, uint32_t *pi,
+                                bool has_prepare, JSStackFrame *sf,
+                                bool is_async);
+static void build_async_backtrace(JSContext *ctx, DynBuf *dbuf,
+                                  JSCallSiteData *csd, uint32_t *pi,
+                                  bool has_prepare, uint32_t stack_trace_limit,
+                                  JSGCObjectHeader *gp);
 static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
 static int _JS_AddIntrinsicCallSite(JSContext *ctx);
@@ -2418,6 +2437,7 @@ JSRuntime *JS_NewRuntime3(const JSRuntimeOptions *options)
     init_list_head(&rt->job_list);
 
     rt->continuation_preserved_embedder_data = JS_UNDEFINED;
+    rt->async_stack_traces = true;
 
     rt->random_bytes = random_bytes;
     rt->random_opaque = random_opaque;
@@ -2713,6 +2733,11 @@ void JS_SetContinuationPreservedEmbedderData(JSRuntime *rt, JSValueConst value)
     JSValue old = rt->continuation_preserved_embedder_data;
     rt->continuation_preserved_embedder_data = js_dup(value);
     JS_FreeValueRT(rt, old);
+}
+
+void JS_SetAsyncStackTraces(JSRuntime *rt, bool enable)
+{
+    rt->async_stack_traces = enable;
 }
 
 bool JS_IsJobPending(JSRuntime *rt)
@@ -8572,51 +8597,65 @@ static bool can_store_error_stack(JSValueConst obj)
 #define JS_BACKTRACE_FLAG_SINGLE_LEVEL     (1 << 1)
 #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
 
-static bool js_is_async_function_frame(JSStackFrame *sf)
+/* Append the frame 'sf' to the stack trace being built (in 'dbuf' if
+   has_prepare is false, in csd[*pi] otherwise) and account for it in *pi.
+   'sf' may be the suspended frame of a coroutine, in which case is_async is
+   true; its prev_frame must then *not* be followed: it points at whatever
+   frame was current when the coroutine was last resumed. */
+static void backtrace_add_frame(JSContext *ctx, DynBuf *dbuf,
+                                JSCallSiteData *csd, uint32_t *pi,
+                                bool has_prepare, JSStackFrame *sf,
+                                bool is_async)
 {
+    const char *func_name_str;
+    const char *str1;
+    JSFunctionBytecode *b;
     JSObject *p;
 
-    p = JS_VALUE_GET_OBJ(sf->cur_func);
-    if (!js_class_has_bytecode(p->class_id))
-        return false;
-    if (!sf->cur_gc_obj)
-        return false;
-    return JS_GC_OBJ_TYPE_ASYNC_FUNCTION == JS_GC_TYPE(sf->cur_gc_obj);
-}
+    if (has_prepare) {
+        js_new_callsite_data(ctx, &csd[*pi], sf);
+        csd[*pi].async = is_async;
+    } else {
+        p = JS_IsObject(sf->cur_func) ? JS_VALUE_GET_OBJ(sf->cur_func) : NULL;
+        b = NULL;
+        if (p && js_class_has_bytecode(p->class_id))
+            b = p->u.func.function_bytecode;
 
-// find the async function that's awaiting a promise from the
-// async funtion in |sf|, or NULL if there is more than one awaiter
-static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
-{
-    JSPromiseFunctionData *fd;
-    JSPromiseReactionData *rd;
-    JSAsyncFunctionData *s;
-    struct list_head *head;
-    JSPromiseData *pd;
-    JSObject *p;
+        /* func_name_str is UTF-8 encoded if needed */
+        func_name_str = get_func_name(ctx, sf->cur_func);
+        if (!func_name_str || func_name_str[0] == '\0')
+            str1 = "<anonymous>";
+        else
+            str1 = func_name_str;
+        dbuf_printf(dbuf, "    at %s%s", is_async ? "async " : "", str1);
+        JS_FreeCString(ctx, func_name_str);
 
-    if (!js_is_async_function_frame(sf))
-        return NULL;
-    s = container_of(sf->cur_gc_obj, JSAsyncFunctionData, header);
-    fd = JS_GetOpaque(s->resolving_funcs[0], JS_CLASS_PROMISE_RESOLVE_FUNCTION);
-    if (!fd)
-        return NULL;
-    pd = JS_GetOpaque(fd->promise, JS_CLASS_PROMISE);
-    if (!pd || pd->promise_state != JS_PROMISE_PENDING)
-        return NULL;
-    head = &pd->promise_reactions[0];
-    if (list_empty(head) || head->next->next != head) // exactly one awaiter
-        return NULL;
-    rd = list_entry(head->next, JSPromiseReactionData, link);
-    if (JS_VALUE_GET_TAG(rd->handler) != JS_TAG_OBJECT)
-        return NULL;
-    p = JS_VALUE_GET_OBJ(rd->handler);
-    if (p->class_id != JS_CLASS_ASYNC_FUNCTION_RESOLVE)
-        return NULL;
-    s = p->u.async_function_data;
-    if (!s->is_active)
-        return NULL;
-    return &s->func_state.frame;
+        /* cur_pc points after the instruction; it is at the start of the
+           bytecode for a coroutine that has not started executing yet */
+        if (b && sf->cur_pc > b->byte_code_buf) {
+            const char *atom_str;
+            int line_num1, col_num1;
+            uint32_t pc;
+
+            pc = sf->cur_pc - b->byte_code_buf - 1;
+            line_num1 = find_line_num(ctx, b, pc, &col_num1);
+            atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
+            dbuf_printf(dbuf, " (%s", atom_str ? atom_str : "<null>");
+            JS_FreeCString(ctx, atom_str);
+            if (line_num1 != -1)
+                dbuf_printf(dbuf, ":%d:%d", line_num1, col_num1);
+            dbuf_putc(dbuf, ')');
+        } else if (b) {
+            // FIXME(bnoordhuis) Missing `sf->cur_pc = pc` in bytecode
+            // handler in JS_CallInternal. Almost never user observable
+            // except with intercepting JS proxies that throw exceptions.
+            dbuf_printf(dbuf, " (missing)");
+        } else {
+            dbuf_printf(dbuf, " (native)");
+        }
+        dbuf_putc(dbuf, '\n');
+    }
+    *pi += 1;
 }
 
 /* if filename != NULL, an additional level is added with the filename
@@ -8625,15 +8664,11 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
 {
-    JSStackFrame *sf, *sf_start, *sf_next, *sf_async;
+    JSStackFrame *sf, *sf_start, *sf_bottom;
     JSValue stack, prepare, saved_exception, error_obj;
     DynBuf dbuf;
-    const char *func_name_str;
-    const char *str1;
     JSObject *p;
-    JSFunctionBytecode *b;
     bool backtrace_barrier, has_prepare, has_filter_func;
-    bool is_async, in_async;
     JSRuntime *rt;
     JSCallSiteData csd[64];
     uint32_t i;
@@ -8711,79 +8746,38 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
         }
     }
 
-    // find async functions that are awaiting the outermost async function's
-    // promise; don't run JS code here, it can change the promise graph
-    sf_async = NULL;
-    in_async = false;
-    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf_next) {
-        is_async = in_async;
-        if (in_async) {
-            sf_next = js_async_caller_frame(sf);
-        } else {
-            if (js_is_async_function_frame(sf))
-                sf_async = sf;
-            sf_next = sf->prev_frame;
-            if (!sf_next && sf_async) {
-                sf_next = js_async_caller_frame(sf_async);
-                in_async = true;
-            }
+    sf_bottom = NULL;
+    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf->prev_frame) {
+        p = JS_VALUE_GET_OBJ(sf->cur_func);
+        backtrace_barrier = false;
+        if (js_class_has_bytecode(p->class_id)) {
+            backtrace_barrier = p->u.func.function_bytecode->backtrace_barrier;
+            /* Keep the coroutine even when captureStackTrace filters out
+               its frame. Only bytecode frames initialize cur_gc_obj. */
+            if (sf->cur_gc_obj)
+                sf_bottom = sf;
         }
 
         if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) {
             backtrace_flags &= ~JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL;
+            if (backtrace_barrier)
+                break;
             continue;
         }
 
-        p = JS_VALUE_GET_OBJ(sf->cur_func);
-        b = NULL;
-        backtrace_barrier = false;
-
-        if (js_class_has_bytecode(p->class_id)) {
-            b = p->u.func.function_bytecode;
-            backtrace_barrier = b->backtrace_barrier;
-        }
-
-        if (has_prepare) {
-            js_new_callsite_data(ctx, &csd[i], sf);
-        } else {
-            /* func_name_str is UTF-8 encoded if needed */
-            func_name_str = get_func_name(ctx, sf->cur_func);
-            if (!func_name_str || func_name_str[0] == '\0')
-                str1 = "<anonymous>";
-            else
-                str1 = func_name_str;
-            dbuf_putstr(&dbuf, is_async ? "    at async " : "    at ");
-            dbuf_putstr(&dbuf, str1);
-            JS_FreeCString(ctx, func_name_str);
-
-            if (b && sf->cur_pc) {
-                const char *atom_str;
-                int line_num1, col_num1;
-                uint32_t pc;
-
-                pc = sf->cur_pc - b->byte_code_buf - 1;
-                line_num1 = find_line_num(ctx, b, pc, &col_num1);
-                atom_str = b->filename ? JS_AtomToCString(ctx, b->filename) : NULL;
-                dbuf_printf(&dbuf, " (%s", atom_str ? atom_str : "<null>");
-                JS_FreeCString(ctx, atom_str);
-                if (line_num1 != -1)
-                    dbuf_printf(&dbuf, ":%d:%d", line_num1, col_num1);
-                dbuf_putc(&dbuf, ')');
-            } else if (b) {
-                // FIXME(bnoordhuis) Missing `sf->cur_pc = pc` in bytecode
-                // handler in JS_CallInternal. Almost never user observable
-                // except with intercepting JS proxies that throw exceptions.
-                dbuf_printf(&dbuf, " (missing)");
-            } else {
-                dbuf_printf(&dbuf, " (native)");
-            }
-            dbuf_putc(&dbuf, '\n');
-        }
-        i++;
+        backtrace_add_frame(ctx, &dbuf, csd, &i, has_prepare, sf, false);
 
         /* stop backtrace if JS_EVAL_FLAG_BACKTRACE_BARRIER was used */
         if (backtrace_barrier)
             break;
+    }
+
+    /* Follow the outermost coroutine only after walking the entire stack.
+       Never cross a backtrace barrier or exceed the frame limit. */
+    if (rt->async_stack_traces && sf == NULL && sf_bottom != NULL &&
+        i < stack_trace_limit) {
+        build_async_backtrace(ctx, &dbuf, csd, &i, has_prepare,
+                              stack_trace_limit, sf_bottom->cur_gc_obj);
     }
  done:
     if (has_prepare) {
@@ -57542,6 +57536,236 @@ static const JSCFunctionListEntry js_promise_proto_funcs[] = {
     JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Promise", JS_PROP_CONFIGURABLE ),
 };
 
+/* Async stack traces
+   ------------------
+   When an error is created while the bottom-most frame belongs to a coroutine
+   (an async function or an async generator, resumed from the job queue), the
+   frames of its async callers are gone from the stack, but they can be
+   recovered from the promise graph: 'await p' registers a resume handler that
+   points back at the suspended coroutine as a reaction of p itself (no wrapper
+   promise is created when p is a native promise, see js_promise_resolve()). So
+   the promise a coroutine settles when it completes leads to the coroutine
+   awaiting it, and so on. Nothing is recorded ahead of time, hence this costs
+   nothing until a stack trace is actually built. See "Zero-cost async stack
+   traces" (https://bit.ly/v8-zero-cost-async-stack-traces). */
+
+/* The promise that the resolving function 'func' of a promise capability
+   settles, or JS_UNDEFINED. The result is borrowed from 'func'. */
+static JSValueConst js_promise_of_resolving_func(JSValueConst func)
+{
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(func) != JS_TAG_OBJECT)
+        return JS_UNDEFINED;
+    p = JS_VALUE_GET_OBJ(func);
+    /* a subclassed capability uses closures we cannot look into */
+    if (p->class_id != JS_CLASS_PROMISE_RESOLVE_FUNCTION &&
+        p->class_id != JS_CLASS_PROMISE_REJECT_FUNCTION)
+        return JS_UNDEFINED;
+    if (!p->u.promise_function_data)
+        return JS_UNDEFINED;
+    return p->u.promise_function_data->promise;
+}
+
+/* The promise that the coroutine 'gp' settles when the operation it is
+   currently performing completes, or JS_UNDEFINED. Borrowed. */
+static JSValueConst js_coro_result_promise(JSGCObjectHeader *gp)
+{
+    JSObject *p;
+
+    switch(JS_GC_TYPE(gp)) {
+    case JS_GC_OBJ_TYPE_ASYNC_FUNCTION:
+        {
+            JSAsyncFunctionData *s = (JSAsyncFunctionData *)gp;
+            return js_promise_of_resolving_func(s->resolving_funcs[0]);
+        }
+    case JS_GC_OBJ_TYPE_JS_OBJECT:
+        p = (JSObject *)gp;
+        if (p->class_id == JS_CLASS_ASYNC_GENERATOR) {
+            JSAsyncGeneratorData *s = p->u.async_generator_data;
+            /* the generator settles the request it is currently serving */
+            if (s && !list_empty(&s->queue))
+                return list_entry(s->queue.next, JSAsyncGeneratorRequest,
+                                  link)->promise;
+        }
+        /* a plain generator is not driven by promises */
+        break;
+    default:
+        break;
+    }
+    return JS_UNDEFINED;
+}
+
+/* The suspended frame of a coroutine, or NULL if it cannot be reported. */
+static JSStackFrame *js_coro_suspended_frame(JSAsyncFunctionState *s)
+{
+    /* cur_sp is NULL while the coroutine runs: such a frame is either the one
+       the backtrace started from or part of a cycle */
+    if (!s->frame.cur_sp)
+        return NULL;
+    if (JS_VALUE_GET_TAG(s->frame.cur_func) != JS_TAG_OBJECT)
+        return NULL;
+    return &s->frame;
+}
+
+/* Report the synthetic frame of the Promise.all()/allSettled()/any() call that
+   the async call chain goes through. */
+static void js_promise_combinator_frame(JSContext *ctx, DynBuf *dbuf,
+                                        JSCallSiteData *csd, uint32_t *pi,
+                                        bool has_prepare,
+                                        JSCFunctionDataRecord *cd)
+{
+    int resolve_type = cd->magic & 3;
+    const char *name;
+    int index;
+
+    switch(resolve_type) {
+    case PROMISE_MAGIC_allSettled:
+        name = "Promise.allSettled";
+        break;
+    case PROMISE_MAGIC_any:
+        name = "Promise.any";
+        break;
+    default:
+        name = "Promise.all";
+        break;
+    }
+    if (JS_VALUE_GET_TAG(cd->data[1]) == JS_TAG_INT)
+        index = JS_VALUE_GET_INT(cd->data[1]);
+    else
+        index = -1;
+
+    if (has_prepare) {
+        JSCallSiteData *c = &csd[*pi];
+
+        c->filename = JS_NULL;
+        c->func = JS_NULL;
+        c->func_name = JS_NewString(ctx, name);
+        if (JS_IsException(c->func_name)) {
+            c->func_name = JS_NULL;
+            JS_FreeValue(ctx, JS_GetException(ctx)); // Clear exception.
+        }
+        c->native = true;
+        c->constructor = false;
+        c->async = true;
+        c->promise_all = (resolve_type == PROMISE_MAGIC_all);
+        c->promise_index = index;
+        c->line_num = -1;
+        c->col_num = -1;
+    } else {
+        dbuf_printf(dbuf, "    at async %s (index %d)\n", name, index);
+    }
+    *pi += 1;
+}
+
+/* Report the await site 'rd', the sole reaction of a pending promise, and
+   return the promise the async call chain continues with (borrowed), or
+   JS_UNDEFINED to stop. */
+static JSValueConst js_async_backtrace_step(JSContext *ctx, DynBuf *dbuf,
+                                            JSCallSiteData *csd, uint32_t *pi,
+                                            bool has_prepare,
+                                            JSPromiseReactionData *rd)
+{
+    JSCFunctionDataRecord *cd;
+    JSStackFrame *sf;
+    JSObject *p;
+
+    if (JS_VALUE_GET_TAG(rd->handler) != JS_TAG_OBJECT)
+        goto forward;
+    p = JS_VALUE_GET_OBJ(rd->handler);
+    switch(p->class_id) {
+    case JS_CLASS_ASYNC_FUNCTION_RESOLVE:
+        /* an await in an async function */
+        {
+            JSAsyncFunctionData *s = p->u.async_function_data;
+
+            if (!s || !s->is_active)
+                return JS_UNDEFINED;
+            sf = js_coro_suspended_frame(&s->func_state);
+            if (!sf)
+                return JS_UNDEFINED;
+            backtrace_add_frame(ctx, dbuf, csd, pi, has_prepare, sf, true);
+            return js_coro_result_promise(&s->header);
+        }
+    case JS_CLASS_PROMISE_RESOLVE_FUNCTION:
+    case JS_CLASS_PROMISE_REJECT_FUNCTION:
+        /* the promise settles another one directly, e.g. with Promise.race():
+           not an await site, but the chain may still lead to one */
+        return js_promise_of_resolving_func(rd->handler);
+    case JS_CLASS_C_FUNCTION_DATA:
+        cd = p->u.c_function_data_record;
+        if (!cd)
+            break;
+        if (cd->func == js_async_generator_resolve_function &&
+            (cd->magic & 2) == 0) {
+            /* an await in an async generator */
+            JSAsyncGeneratorData *s;
+
+            if (JS_VALUE_GET_TAG(cd->data[0]) != JS_TAG_OBJECT)
+                return JS_UNDEFINED;
+            p = JS_VALUE_GET_OBJ(cd->data[0]);
+            if (p->class_id != JS_CLASS_ASYNC_GENERATOR)
+                return JS_UNDEFINED;
+            s = p->u.async_generator_data;
+            if (!s || s->state == JS_ASYNC_GENERATOR_STATE_COMPLETED ||
+                s->state == JS_ASYNC_GENERATOR_STATE_AWAITING_RETURN)
+                return JS_UNDEFINED;
+            sf = js_coro_suspended_frame(&s->func_state);
+            if (!sf)
+                return JS_UNDEFINED;
+            backtrace_add_frame(ctx, dbuf, csd, pi, has_prepare, sf, true);
+            return js_coro_result_promise(&p->header);
+        }
+        if (cd->func == js_promise_all_resolve_element) {
+            /* report the combinator itself and continue with the promise it
+               settles when all of its elements are done */
+            js_promise_combinator_frame(ctx, dbuf, csd, pi, has_prepare, cd);
+            return js_promise_of_resolving_func(cd->data[3]);
+        }
+        break;
+    default:
+        break;
+    }
+ forward:
+    /* an ordinary then(): the handler is not an await site, but the promise it
+       settles may itself be awaited */
+    return js_promise_of_resolving_func(rd->resolving_funcs[0]);
+}
+
+/* Extend the stack trace being built with the async call chain of the
+   coroutine 'gp', which owns the bottom-most frame of the stack. */
+static void build_async_backtrace(JSContext *ctx, DynBuf *dbuf,
+                                  JSCallSiteData *csd, uint32_t *pi,
+                                  bool has_prepare, uint32_t stack_trace_limit,
+                                  JSGCObjectHeader *gp)
+{
+    JSValueConst promise;
+    int hops;
+
+    promise = js_coro_result_promise(gp);
+    /* the hop count bounds the promises skipped over without reporting a
+       frame; a promise graph built with then() can contain a cycle */
+    for (hops = 0; hops < 64 && *pi < stack_trace_limit; hops++) {
+        JSPromiseData *s;
+        struct list_head *reactions;
+
+        s = JS_GetOpaque(promise, JS_CLASS_PROMISE);
+        if (!s)
+            break;
+        /* The reactions of a settled promise have already been moved to the
+           job queue. With no reaction, or with several of them, there is no
+           single chain of events to report, so give up (as V8 does). */
+        reactions = &s->promise_reactions[0];
+        if (s->promise_state != JS_PROMISE_PENDING ||
+            list_empty(reactions) || reactions->next != reactions->prev)
+            break;
+        promise = js_async_backtrace_step(ctx, dbuf, csd, pi, has_prepare,
+                                          list_entry(reactions->next,
+                                                     JSPromiseReactionData,
+                                                     link));
+    }
+}
+
 /* AsyncFunction */
 static const JSCFunctionListEntry js_async_function_proto_funcs[] = {
     JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "AsyncFunction", JS_PROP_CONFIGURABLE ),
@@ -64415,6 +64639,9 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
     JSObject *p;
 
     csd->constructor = sf->is_constructor;
+    csd->async = false;
+    csd->promise_all = false;
+    csd->promise_index = -1;
     p = JS_VALUE_GET_OBJ(sf->cur_func);
     // Do not hand out functions that script cannot obtain otherwise and
     // that are not meant to be called by it: the engine's own closures
@@ -64438,7 +64665,8 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
     if (JS_IsException(csd->func_name))
         csd->func_name = JS_NULL;
 
-    if (js_class_has_bytecode(p->class_id)) {
+    if (js_class_has_bytecode(p->class_id) &&
+        sf->cur_pc > p->u.func.function_bytecode->byte_code_buf) {
         JSFunctionBytecode *b = p->u.func.function_bytecode;
         int line_num1, col_num1;
         line_num1 = find_line_num(ctx, b,
@@ -64466,6 +64694,9 @@ static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const cha
     csd->func_name = JS_NULL;
     csd->native = false;
     csd->constructor = false;
+    csd->async = false;
+    csd->promise_all = false;
+    csd->promise_index = -1;
     csd->line_num = line_num;
     csd->col_num = col_num;
     /* filename is UTF-8 encoded if needed (original argument to __JS_EvalInternal()) */
@@ -64485,20 +64716,13 @@ static JSValue js_callsite_getfield(JSContext *ctx, JSValueConst this_val, int a
     return js_dup(*field);
 }
 
-static JSValue js_callsite_isnative(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+static JSValue js_callsite_getbool(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
 {
     JSCallSiteData *csd = JS_GetOpaque2(ctx, this_val, JS_CLASS_CALL_SITE);
     if (!csd)
         return JS_EXCEPTION;
-    return js_bool(csd->native);
-}
-
-static JSValue js_callsite_isconstructor(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
-{
-    JSCallSiteData *csd = JS_GetOpaque2(ctx, this_val, JS_CLASS_CALL_SITE);
-    if (!csd)
-        return JS_EXCEPTION;
-    return js_bool(csd->constructor);
+    bool *field = (void *)((char *)csd + magic);
+    return js_bool(*field);
 }
 
 static JSValue js_callsite_getnumber(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
@@ -64514,8 +64738,11 @@ static JSValue js_callsite_getnumber(JSContext *ctx, JSValueConst this_val, int 
 }
 
 static const JSCFunctionListEntry js_callsite_proto_funcs[] = {
-    JS_CFUNC_DEF(&builtin[JS_ATOM_isNative], 0, js_callsite_isnative),
-    JS_CFUNC_DEF(&builtin[JS_ATOM_isConstructor], 0, js_callsite_isconstructor),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isNative], 0, js_callsite_getbool, offsetof(JSCallSiteData, native)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isConstructor], 0, js_callsite_getbool, offsetof(JSCallSiteData, constructor)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isAsync], 0, js_callsite_getbool, offsetof(JSCallSiteData, async)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_isPromiseAll], 0, js_callsite_getbool, offsetof(JSCallSiteData, promise_all)),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getPromiseIndex], 0, js_callsite_getnumber, offsetof(JSCallSiteData, promise_index)),
     JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFileName], 0, js_callsite_getfield, offsetof(JSCallSiteData, filename)),
     JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFunction], 0, js_callsite_getfield, offsetof(JSCallSiteData, func)),
     JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFunctionName], 0, js_callsite_getfield, offsetof(JSCallSiteData, func_name)),
