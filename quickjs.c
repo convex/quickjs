@@ -1261,6 +1261,9 @@ typedef struct JSCallSiteData {
     JSValue func_name;
     bool native;
     bool constructor;
+    bool async;
+    bool promise_all;
+    int promise_index; /* -1 if not a Promise.all() or similar frame */
     int line_num;
     int col_num;
 } JSCallSiteData;
@@ -1648,6 +1651,7 @@ static void js_set_uncatchable_error(JSValueConst val, bool flag);
 static JSValue js_new_callsite(JSContext *ctx, JSCallSiteData *csd);
 static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFrame *sf);
 static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const char *filename, int line_num, int col_num);
+static void js_new_callsite_data3(JSContext *ctx, JSCallSiteData *csd, const char *func_name, bool is_all, int index);
 static int _JS_AddIntrinsicCallSite(JSContext *ctx);
 
 static void JS_SetOpaqueInternal(JSValueConst obj, void *opaque);
@@ -8608,7 +8612,8 @@ static bool can_store_error_stack(JSValueConst obj)
 #define JS_BACKTRACE_FLAG_SINGLE_LEVEL     (1 << 1)
 #define JS_BACKTRACE_FLAG_FILTER_FUNC      (1 << 2)
 
-static bool js_is_async_function_frame(JSStackFrame *sf)
+// true if |sf| belongs to an async function or async generator
+static bool js_is_async_frame(JSStackFrame *sf)
 {
     JSObject *p;
 
@@ -8617,43 +8622,16 @@ static bool js_is_async_function_frame(JSStackFrame *sf)
         return false;
     if (!sf->cur_gc_obj)
         return false;
-    return JS_GC_OBJ_TYPE_ASYNC_FUNCTION == JS_GC_TYPE(sf->cur_gc_obj);
+    if (JS_GC_OBJ_TYPE_ASYNC_FUNCTION == JS_GC_TYPE(sf->cur_gc_obj))
+        return true;
+    if (JS_GC_OBJ_TYPE_JS_OBJECT != JS_GC_TYPE(sf->cur_gc_obj))
+        return false;
+    p = (JSObject *)sf->cur_gc_obj;
+    return p->class_id == JS_CLASS_ASYNC_GENERATOR;
 }
 
-// find the async function that's awaiting a promise from the
-// async funtion in |sf|, or NULL if there is more than one awaiter
-static JSStackFrame *js_async_caller_frame(JSStackFrame *sf)
-{
-    JSPromiseFunctionData *fd;
-    JSPromiseReactionData *rd;
-    JSAsyncFunctionData *s;
-    struct list_head *head;
-    JSPromiseData *pd;
-    JSObject *p;
-
-    if (!js_is_async_function_frame(sf))
-        return NULL;
-    s = container_of(sf->cur_gc_obj, JSAsyncFunctionData, header);
-    fd = JS_GetOpaque(s->resolving_funcs[0], JS_CLASS_PROMISE_RESOLVE_FUNCTION);
-    if (!fd)
-        return NULL;
-    pd = JS_GetOpaque(fd->promise, JS_CLASS_PROMISE);
-    if (!pd || pd->promise_state != JS_PROMISE_PENDING)
-        return NULL;
-    head = &pd->promise_reactions[0];
-    if (list_empty(head) || head->next->next != head) // exactly one awaiter
-        return NULL;
-    rd = list_entry(head->next, JSPromiseReactionData, link);
-    if (JS_VALUE_GET_TAG(rd->handler) != JS_TAG_OBJECT)
-        return NULL;
-    p = JS_VALUE_GET_OBJ(rd->handler);
-    if (p->class_id != JS_CLASS_ASYNC_FUNCTION_RESOLVE)
-        return NULL;
-    s = p->u.async_function_data;
-    if (!s->is_active)
-        return NULL;
-    return &s->func_state.frame;
-}
+static JSStackFrame *js_async_caller_frame(JSStackFrame *sf,
+                                           JSCFunctionDataRecord **pcd);
 
 /* if filename != NULL, an additional level is added with the filename
    and line number information (used for parse error). */
@@ -8661,7 +8639,11 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
                             JSValueConst filter_func, const char *filename,
                             int line_num, int col_num, int backtrace_flags)
 {
+    static const char combinator_names[][20] = {
+        "Promise.all", "Promise.allSettled", "Promise.any",
+    };
     JSStackFrame *sf, *sf_start, *sf_next, *sf_async;
+    JSCFunctionDataRecord *cd, *cd_next;
     JSValue stack, prepare, saved_exception, error_obj;
     DynBuf dbuf;
     const char *func_name_str;
@@ -8751,18 +8733,32 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
     // promise; don't run JS code here, it can change the promise graph
     sf_async = NULL;
     in_async = false;
-    for (sf = sf_start; sf != NULL && i < stack_trace_limit; sf = sf_next) {
+    cd = NULL; // set instead of |sf| for a Promise.all() or similar frame
+    for (sf = sf_start; (sf || cd) && i < stack_trace_limit; sf = sf_next, cd = cd_next) {
         is_async = in_async;
+        cd_next = cd;
         if (in_async) {
-            sf_next = js_async_caller_frame(sf);
+            sf_next = js_async_caller_frame(sf, &cd_next);
         } else {
-            if (js_is_async_function_frame(sf))
+            if (js_is_async_frame(sf))
                 sf_async = sf;
             sf_next = sf->prev_frame;
             if (!sf_next && sf_async) {
-                sf_next = js_async_caller_frame(sf_async);
+                sf_next = js_async_caller_frame(sf_async, &cd_next);
                 in_async = true;
             }
+        }
+
+        if (cd) {
+            const char *name = combinator_names[cd->magic & 3];
+            int index = JS_VALUE_GET_INT(cd->data[1]);
+
+            if (has_prepare)
+                js_new_callsite_data3(ctx, &csd[i], name, (cd->magic & 3) == 0, index);
+            else
+                dbuf_printf(&dbuf, "    at async %s (index %d)\n", name, index);
+            i++;
+            continue;
         }
 
         if (backtrace_flags & JS_BACKTRACE_FLAG_SKIP_FIRST_LEVEL) {
@@ -8781,6 +8777,7 @@ static void build_backtrace(JSContext *ctx, JSValueConst error_val,
 
         if (has_prepare) {
             js_new_callsite_data(ctx, &csd[i], sf);
+            csd[i].async = is_async;
         } else {
             /* func_name_str is UTF-8 encoded if needed */
             func_name_str = get_func_name(ctx, sf->cur_func);
@@ -57578,6 +57575,85 @@ static const JSCFunctionListEntry js_promise_proto_funcs[] = {
     JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "Promise", JS_PROP_CONFIGURABLE ),
 };
 
+// the promise that resolving function |func| settles, or undefined
+static JSValueConst js_resolving_func_promise(JSValueConst func)
+{
+    JSPromiseFunctionData *fd;
+
+    fd = JS_GetOpaque(func, JS_CLASS_PROMISE_RESOLVE_FUNCTION);
+    if (!fd)
+        fd = JS_GetOpaque(func, JS_CLASS_PROMISE_REJECT_FUNCTION);
+    return fd ? fd->promise : JS_UNDEFINED;
+}
+
+// find what is awaiting the async function or generator in |sf|, or the
+// Promise.all() or similar call in |*pcd| if set. Returns the frame of the
+// awaiting function; or sets |*pcd| and returns NULL if it's such a call;
+// or returns NULL if there is no awaiter or more than one
+static JSStackFrame *js_async_caller_frame(JSStackFrame *sf,
+                                           JSCFunctionDataRecord **pcd)
+{
+    JSCFunctionDataRecord *cd;
+    JSPromiseReactionData *rd;
+    JSAsyncGeneratorData *g;
+    JSAsyncFunctionData *s;
+    struct list_head *head;
+    JSPromiseData *pd;
+    JSValueConst promise;
+    JSObject *p;
+    int i, hops;
+
+    cd = *pcd;
+    *pcd = NULL;
+    if (cd) {
+        promise = js_resolving_func_promise(cd->data[3]);
+    } else if (JS_GC_OBJ_TYPE_ASYNC_FUNCTION == JS_GC_TYPE(sf->cur_gc_obj)) {
+        s = container_of(sf->cur_gc_obj, JSAsyncFunctionData, header);
+        promise = js_resolving_func_promise(s->resolving_funcs[0]);
+    } else {
+        p = (JSObject *)sf->cur_gc_obj;
+        g = p->u.async_generator_data;
+        if (!g || list_empty(&g->queue))
+            return NULL;
+        promise = list_entry(g->queue.next, JSAsyncGeneratorRequest, link)->promise;
+    }
+    // skip over promises that are merely chained, e.g. with then(); such
+    // chains can be cyclic
+    for (hops = 0; hops < 64; hops++) {
+        pd = JS_GetOpaque(promise, JS_CLASS_PROMISE);
+        if (!pd || pd->promise_state != JS_PROMISE_PENDING)
+            return NULL;
+        for (i = 1; i >= 0; i--) {
+            head = &pd->promise_reactions[i];
+            if (list_empty(head) || head->next->next != head) // exactly one awaiter
+                return NULL;
+            rd = list_entry(head->next, JSPromiseReactionData, link);
+            // Promise.any() tracks its elements in the reject handler
+            cd = JS_GetOpaque(rd->handler, JS_CLASS_C_FUNCTION_DATA);
+            if (cd && cd->func == js_promise_all_resolve_element) {
+                *pcd = cd;
+                return NULL;
+            }
+        }
+        if (cd && cd->func == js_async_generator_resolve_function && cd->magic < 2) {
+            g = JS_GetOpaque(cd->data[0], JS_CLASS_ASYNC_GENERATOR);
+            if (!g || g->state == JS_ASYNC_GENERATOR_STATE_COMPLETED)
+                return NULL;
+            sf = &g->func_state.frame;
+            return sf->cur_sp ? sf : NULL; // NULL if running
+        }
+        s = JS_GetOpaque(rd->handler, JS_CLASS_ASYNC_FUNCTION_RESOLVE);
+        if (s) {
+            sf = &s->func_state.frame;
+            return s->is_active && sf->cur_sp ? sf : NULL;
+        }
+        promise = js_resolving_func_promise(rd->handler); // Promise.race()
+        if (JS_IsUndefined(promise))
+            promise = js_resolving_func_promise(rd->resolving_funcs[0]);
+    }
+    return NULL;
+}
+
 /* AsyncFunction */
 static const JSCFunctionListEntry js_async_function_proto_funcs[] = {
     JS_PROP_STRING_DEF(&builtin[JS_ATOM_Symbol_toStringTag], "AsyncFunction", JS_PROP_CONFIGURABLE ),
@@ -64462,6 +64538,9 @@ static void js_new_callsite_data(JSContext *ctx, JSCallSiteData *csd, JSStackFra
     JSObject *p;
 
     csd->constructor = sf->is_constructor;
+    csd->async = false;
+    csd->promise_all = false;
+    csd->promise_index = -1;
     p = JS_VALUE_GET_OBJ(sf->cur_func);
     // Do not hand out functions that script cannot obtain otherwise and
     // that are not meant to be called by it: the engine's own closures
@@ -64513,6 +64592,9 @@ static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const cha
     csd->func_name = JS_NULL;
     csd->native = false;
     csd->constructor = false;
+    csd->async = false;
+    csd->promise_all = false;
+    csd->promise_index = -1;
     csd->line_num = line_num;
     csd->col_num = col_num;
     /* filename is UTF-8 encoded if needed (original argument to __JS_EvalInternal()) */
@@ -64521,6 +64603,24 @@ static void js_new_callsite_data2(JSContext *ctx, JSCallSiteData *csd, const cha
         csd->filename = JS_NULL;
         JS_FreeValue(ctx, JS_GetException(ctx)); // Clear exception.
     }
+}
+
+static void js_new_callsite_data3(JSContext *ctx, JSCallSiteData *csd, const char *func_name, bool is_all, int index)
+{
+    csd->filename = JS_NULL;
+    csd->func = JS_NULL;
+    csd->func_name = JS_NewString(ctx, func_name);
+    if (JS_IsException(csd->func_name)) {
+        csd->func_name = JS_NULL;
+        JS_FreeValue(ctx, JS_GetException(ctx)); // Clear exception.
+    }
+    csd->native = true;
+    csd->constructor = false;
+    csd->async = true;
+    csd->promise_all = is_all;
+    csd->promise_index = index;
+    csd->line_num = -1;
+    csd->col_num = -1;
 }
 
 static JSValue js_callsite_getfield(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
@@ -64548,6 +64648,22 @@ static JSValue js_callsite_isconstructor(JSContext *ctx, JSValueConst this_val, 
     return js_bool(csd->constructor);
 }
 
+static JSValue js_callsite_isasync(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSCallSiteData *csd = JS_GetOpaque2(ctx, this_val, JS_CLASS_CALL_SITE);
+    if (!csd)
+        return JS_EXCEPTION;
+    return js_bool(csd->async);
+}
+
+static JSValue js_callsite_ispromiseall(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv)
+{
+    JSCallSiteData *csd = JS_GetOpaque2(ctx, this_val, JS_CLASS_CALL_SITE);
+    if (!csd)
+        return JS_EXCEPTION;
+    return js_bool(csd->promise_all);
+}
+
 static JSValue js_callsite_getnumber(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv, int magic)
 {
     JSCallSiteData *csd = JS_GetOpaque2(ctx, this_val, JS_CLASS_CALL_SITE);
@@ -64563,6 +64679,9 @@ static JSValue js_callsite_getnumber(JSContext *ctx, JSValueConst this_val, int 
 static const JSCFunctionListEntry js_callsite_proto_funcs[] = {
     JS_CFUNC_DEF(&builtin[JS_ATOM_isNative], 0, js_callsite_isnative),
     JS_CFUNC_DEF(&builtin[JS_ATOM_isConstructor], 0, js_callsite_isconstructor),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isAsync], 0, js_callsite_isasync),
+    JS_CFUNC_DEF(&builtin[JS_ATOM_isPromiseAll], 0, js_callsite_ispromiseall),
+    JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getPromiseIndex], 0, js_callsite_getnumber, offsetof(JSCallSiteData, promise_index)),
     JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFileName], 0, js_callsite_getfield, offsetof(JSCallSiteData, filename)),
     JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFunction], 0, js_callsite_getfield, offsetof(JSCallSiteData, func)),
     JS_CFUNC_MAGIC_DEF(&builtin[JS_ATOM_getFunctionName], 0, js_callsite_getfield, offsetof(JSCallSiteData, func_name)),
